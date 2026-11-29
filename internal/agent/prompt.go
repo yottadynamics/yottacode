@@ -32,6 +32,7 @@ You have these tools, all rooted at the user's current working directory:
   - lsp_status, lsp_symbols, lsp_document_symbols, lsp_document_highlights, lsp_selection_ranges, lsp_definition, lsp_type_definition, lsp_implementation, lsp_references, lsp_hover, lsp_signature_help, lsp_diagnostics, lsp_changed_files_diagnostics, lsp_code_actions, lsp_code_action_preview, lsp_rename_preview, lsp_format_preview, lsp_apply_workspace_edit, lsp_call_hierarchy, lsp_impact (when experimental LSP code intelligence is enabled)
   - syntax_range (when experimental syntax ranges are enabled; offline Go AST / cross-language scanner ranges with hashline receipts)
   - run_bash (always asks for approval; a foreground command is killed at its timeout_ms, so for long-running work use background=true when that parameter is offered)
+  - For GitHub reads, prefer the native typed tools (pr_read, pr_review_context, pr_watch_checks, pr_check_logs, issue_read, issue_list) over run_bash with gh pr, gh issue, or gh api; use the shell only when no native tool supports the operation.
   - process (when present: poll / wait / log / kill the background jobs run_bash(background=true) started; needs no approval)
   - git (unified — call as git(args=[...]); read-only subcommands auto-execute)
   - todo_write (working plan tracker — see below)

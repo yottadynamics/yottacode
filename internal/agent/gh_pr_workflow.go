@@ -968,10 +968,10 @@ func (t *GHPRReviewContextTool) Description() string {
 		"check-run with state and conclusion + a failing-checks summary. " +
 		"Use this for any PR review, audit, or 'what changed and is CI " +
 		"green' question — three API calls, one snapshot. Prefer this " +
-		"over shelling out to `gh pr view`, `gh pr diff`, or `gh pr " +
-		"checks` from run_bash: the typed call is faster, handles auth " +
-		"directly, and returns structured data the model can branch on " +
-		"(## state flags for not_found / github_unavailable; ## " +
+		"green' question — three API calls, one snapshot. Prefer this " +
+		"over shelling out with `gh pr view`, `gh pr diff`, `gh pr checks`, " +
+		"or `gh api` from run_bash: the typed call is faster, handles " +
+		"auth directly, and returns structured data the model can branch on " +
 		"checks.summary for CI rollup). If you only need PR metadata " +
 		"(no diff, no checks), use pr_read instead — single API call, " +
 		"same metadata shape. Ref is the PR number or branch name; " +
@@ -1508,15 +1508,15 @@ func (t *GHPRReadTool) Description() string {
 	return "Fetch typed metadata for a single pull request: number, " +
 		"title, body, state, draft flag, base/head refs, head SHA, " +
 		"mergeable state, author, labels, URL. ONE API call — no diff, " +
-		"no check-runs. Prefer this over shelling out to `gh pr view " +
-		"--json ...` from run_bash whenever the goal is reading PR " +
-		"metadata: faster, no subprocess, structured result. Use " +
-		"pr_review_context instead when the diff or CI status also " +
-		"matters (PR review, audit). Ref is the PR number or branch " +
-		"name; empty defaults to the current branch. Returns a typed " +
-		"snapshot keyed by section headers (## state then ## pr); " +
-		"## state flags not_found / github_unavailable so the caller can " +
-		"branch without parsing free-text errors."
+		"no check-runs. Prefer this over shelling out with `gh pr view`, " +
+		"`gh api`, or other GitHub CLI commands from run_bash whenever " +
+		"the goal is reading PR metadata: faster, no subprocess, " +
+		"structured result. Use pr_review_context instead when the diff " +
+		"or CI status also matters (PR review, audit). Ref is the PR " +
+		"number or branch name; empty defaults to the current branch. " +
+		"Returns a typed snapshot keyed by section headers (## state " +
+		"then ## pr); ## state flags not_found / github_unavailable so " +
+		"the caller can branch without parsing free-text errors."
 }
 
 func (t *GHPRReadTool) Schema() map[string]any {

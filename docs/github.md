@@ -42,9 +42,11 @@ yottacode to pick up the new token.
 | `issue_list` | Open issues matching label / assignee / milestone filters. |
 
 The two read tools the model is most likely to reach for via
-`run_bash gh pr view --json …` are `pr_read` (body-only) and
-`pr_review_context` (review). Each tool's description explicitly
-calls out the typed-vs-bash trade-off so the model picks correctly.
+`run_bash` with `gh pr view`, `gh api`, or equivalent CLI commands are
+`pr_read` (metadata-only) and `pr_review_context` (review). Each tool's
+description explicitly calls out the typed-vs-bash trade-off so the model
+picks correctly. Native tools should be preferred because they return
+bounded structured data instead of flooding the context with raw JSON.
 
 ### Write tools (approval required)
 
