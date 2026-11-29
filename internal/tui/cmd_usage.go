@@ -1192,14 +1192,14 @@ func totalTokensFor(u adapter.Usage) int64 {
 }
 
 // renderTurnFooter composes the quiet end-of-turn receipt — how long the
-// turn took, plus this turn's exact token total when the provider reported
-// usage. The token clause is dropped when usage is zero (providers that
-// don't report it) so the line stays "◦ thought · 12s". Uses
-// the same total-tokens basis as /usage and the subagent cards, so every
-// surface counts tokens the same way. Compact k/M formatting (formatTokens)
-// keeps it glanceable, unlike /usage's exact comma counts.
-func renderTurnFooter(elapsed time.Duration, turnUsage adapter.Usage) string {
-	details := []string{}
+// turn took, when it finished, plus this turn's exact token total when the
+// provider reported usage. The token clause is dropped when usage is zero
+// (providers that don't report it) so the line stays compact. Uses the same
+// total-tokens basis as /usage and the subagent cards, so every surface counts
+// tokens the same way. Compact k/M formatting (formatTokens) keeps it
+// glanceable, unlike /usage's exact comma counts.
+func renderTurnFooter(elapsed time.Duration, turnUsage adapter.Usage, finishedAt time.Time) string {
+	details := []string{finishedAt.Local().Format("3:04 PM")}
 	if tok := int(totalTokensFor(turnUsage)); tok > 0 {
 		details = append(details, formatTokens(tok)+" tokens")
 	}

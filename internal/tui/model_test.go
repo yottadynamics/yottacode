@@ -2019,6 +2019,9 @@ func TestModel_TurnDoneAppendsThoughtForFootnote(t *testing.T) {
 	if !strings.Contains(got, "7s") {
 		t.Errorf("footnote should include the elapsed seconds: %q", got)
 	}
+	if !strings.Contains(got, time.Now().Format("3:04 PM")) {
+		t.Errorf("footnote should include the completion time: %q", got)
+	}
 	if !strings.HasSuffix(got, "\n\n") {
 		t.Errorf("thought footnote should leave a blank spacer after it: %q", got)
 	}
@@ -2976,13 +2979,21 @@ func TestTranscriptFollowStopsAfterManualScroll(t *testing.T) {
 	}
 }
 
-func TestView_RendersTranscriptScrollbarWhenScrollable(t *testing.T) {
+func TestView_RendersCompactTranscriptScrollIndicator(t *testing.T) {
 	m := newSelectableTranscriptModel(t)
-	m.awaitingApproval = true
-	m.approvalTool = "exit_plan_mode"
+	m.transcriptViewport.PageUp()
+	m.updateTranscriptFollowIntent()
 
-	view := stripANSI(m.View().Content)
-	if !strings.Contains(view, "█") {
-		t.Fatalf("scrollable transcript should render a visible scrollbar; got %q", view)
+	indicator := stripANSI(m.renderTranscriptScrollIndicator())
+	if indicator == "" || !strings.Contains(indicator, "↑") {
+		t.Fatalf("scrolled transcript should render a compact upward indicator; got %q", indicator)
+	}
+	if strings.Contains(stripANSI(m.renderTranscriptViewport()), "█") {
+		t.Fatal("transcript viewport should not render a scrollbar thumb")
+	}
+
+	m.transcriptViewport.GotoBottom()
+	if got := m.renderTranscriptScrollIndicator(); got != "" {
+		t.Fatalf("bottom-of-transcript indicator = %q, want hidden", stripANSI(got))
 	}
 }
