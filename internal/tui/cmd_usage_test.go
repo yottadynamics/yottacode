@@ -194,18 +194,22 @@ func TestRenderSessionUsage_FoldsSubagents(t *testing.T) {
 	}
 }
 
-// TestRenderTurnFooter: the end-of-turn footer shows the turn's exact token
-// total when usage was reported, and stays duration-only when it wasn't.
+// TestRenderTurnFooter: the end-of-turn footer shows the completion time and
+// exact token total when usage was reported, omitting tokens when it wasn't.
 func TestRenderTurnFooter(t *testing.T) {
-	withUsage := renderTurnFooter(12*time.Second, adapter.Usage{InputTokens: 3_000, OutputTokens: 200, CacheReadTokens: 40_000})
+	finishedAt := time.Date(2026, time.November, 29, 15, 4, 0, 0, time.Local)
+	withUsage := renderTurnFooter(12*time.Second, adapter.Usage{InputTokens: 3_000, OutputTokens: 200, CacheReadTokens: 40_000}, finishedAt)
 	if !strings.Contains(withUsage, "◦ thought") {
 		t.Errorf("footer must keep the duration receipt; got %q", withUsage)
 	}
 	if !strings.Contains(withUsage, "tokens") {
 		t.Errorf("footer must show tokens when usage is reported; got %q", withUsage)
 	}
+	if !strings.Contains(withUsage, "3:04 PM") {
+		t.Errorf("footer must show the completion time; got %q", withUsage)
+	}
 
-	noUsage := renderTurnFooter(5*time.Second, adapter.Usage{})
+	noUsage := renderTurnFooter(5*time.Second, adapter.Usage{}, finishedAt)
 	if strings.Contains(noUsage, "tokens") {
 		t.Errorf("footer must omit tokens when usage is zero; got %q", noUsage)
 	}

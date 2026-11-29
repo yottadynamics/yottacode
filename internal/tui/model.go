@@ -3556,7 +3556,8 @@ func (m Model) aboveInputRows() []string {
 // visible without requiring every overlay renderer to duplicate footer copy.
 func (m Model) renderKeyHintRow() string {
 	hints := m.contextualKeyHints()
-	if len(hints) == 0 {
+	indicator := m.renderTranscriptScrollIndicator()
+	if len(hints) == 0 && indicator == "" {
 		return ""
 	}
 	line := strings.Join(hints, " · ")
@@ -3565,10 +3566,61 @@ func (m Model) renderKeyHintRow() string {
 	if width > indent {
 		width -= indent
 	}
-	if width > 0 && lipgloss.Width(line) > width {
+	if indicator != "" {
+		indicatorWidth := lipgloss.Width(indicator)
+		if line != "" {
+			indicatorWidth += lipgloss.Width(" · ")
+		}
+		if width > indicatorWidth {
+			lineWidth := width - indicatorWidth
+			if lipgloss.Width(line) > lineWidth {
+				line = ansi.Truncate(line, lineWidth, "…")
+			}
+		} else {
+			line = ""
+			if width > 0 && lipgloss.Width(indicator) > width {
+				indicator = ansi.Truncate(indicator, width, "…")
+			}
+		}
+	} else if width > 0 && lipgloss.Width(line) > width {
 		line = ansi.Truncate(line, width, "…")
 	}
-	return strings.Repeat(" ", indent) + styleHint.Render(line)
+	left := styleHint.Render(line)
+	if indicator == "" {
+		return strings.Repeat(" ", indent) + left
+	}
+	if left != "" {
+		left += lipgloss.NewStyle().Foreground(colorDim).Render(" · ")
+	}
+	used := lipgloss.Width(left) + lipgloss.Width(indicator)
+	gap := max(width-used, 1)
+	return strings.Repeat(" ", indent) + left + strings.Repeat(" ", gap) + indicator
+}
+
+// renderTranscriptScrollIndicator shows hidden transcript rows only while the
+// viewport is away from the bottom. Counts are more useful than a percentage
+// for keyboard scrolling because they tell the user exactly how much history
+// remains in either direction.
+func (m Model) renderTranscriptScrollIndicator() string {
+	if !m.enteredConversation || m.transcriptViewport.Height() <= 0 || m.transcriptViewport.AtBottom() {
+		return ""
+	}
+	above := m.transcriptViewport.YOffset()
+	below := m.transcriptViewport.TotalLineCount() - above - m.transcriptViewport.Height()
+	if below < 0 {
+		below = 0
+	}
+	parts := make([]string, 0, 2)
+	if above > 0 {
+		parts = append(parts, fmt.Sprintf("%d↑", above))
+	}
+	if below > 0 {
+		parts = append(parts, fmt.Sprintf("%d↓", below))
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return lipgloss.NewStyle().Foreground(colorDim).Render(strings.Join(parts, " · "))
 }
 
 // contextualKeyHints reports the active focus zone's most useful bindings. The
@@ -6596,7 +6648,8 @@ func (m Model) handleAgentEvent(ev agent.Event) (tea.Model, tea.Cmd) {
 		// dim/italic style as other inline notices so it fades into
 		// scrollback as a quiet receipt.
 		if !m.turnStart.IsZero() {
-			m.appendLine(styleTurnFooter.Render(renderTurnFooter(time.Since(m.turnStart), m.turnUsage)))
+			finishedAt := time.Now()
+			m.appendLine(styleTurnFooter.Render(renderTurnFooter(finishedAt.Sub(m.turnStart), m.turnUsage, finishedAt)))
 			// Leave one quiet spacer after the thought receipt so the next
 			// user prompt/tool block doesn't visually attach to the prior turn.
 			m.appendLine("")
@@ -7783,70 +7836,10 @@ func (m *Model) queuePrintlnIndented(s string, leftMargin int) {
 	m.transcriptDirty = true
 }
 
-// renderTranscriptViewport adds a one-column scrollbar beside the owned
-// transcript viewport when the transcript is longer than the visible frame.
-// yottacode runs in alt-screen, so users do not get a terminal-native scrollbar;
-// the in-frame rail makes it obvious that PgUp/PgDn and mouse wheel scrolling
-// can reveal more plan or approval context behind a modal.
+// renderTranscriptViewport returns the owned transcript viewport. Scrolling is
+// indicated compactly in the footer help row rather than with a permanent rail.
 func (m Model) renderTranscriptViewport() string {
-	view := m.transcriptViewport.View()
-	if !m.transcriptScrollbarVisible() {
-		return view
-	}
-	lines := strings.Split(view, "\n")
-	height := m.transcriptViewport.Height()
-	if height <= 0 {
-		return view
-	}
-	for len(lines) < height {
-		lines = append(lines, "")
-	}
-	rail := m.renderTranscriptScrollbar(height)
-	out := make([]string, height)
-	contentWidth := max(m.width-1, 0)
-	for i := 0; i < height; i++ {
-		line := ""
-		if i < len(lines) {
-			line = lines[i]
-		}
-		line = ansi.Truncate(line, contentWidth, "")
-		line = lipgloss.NewStyle().Width(contentWidth).Render(line)
-		out[i] = line + rail[i]
-	}
-	return strings.Join(out, "\n")
-}
-
-// transcriptScrollbarVisible reports whether there is hidden transcript content
-// above or below the current viewport window.
-func (m Model) transcriptScrollbarVisible() bool {
-	return m.enteredConversation && m.transcriptViewport.Height() > 0 && len(m.transcriptRows) > m.transcriptViewport.Height()
-}
-
-// renderTranscriptScrollbar returns one glyph per visible transcript row. The
-// filled thumb uses the viewport's scroll percent, while the dim rail marks the
-// rest of the scrollable range without stealing much horizontal space.
-func (m Model) renderTranscriptScrollbar(height int) []string {
-	rail := make([]string, height)
-	for i := range rail {
-		rail[i] = lipgloss.NewStyle().Foreground(colorDim).Render("│")
-	}
-	if height <= 0 {
-		return rail
-	}
-	contentRows := len(m.transcriptRows)
-	thumbHeight := max(1, height*height/max(contentRows, height))
-	if thumbHeight > height {
-		thumbHeight = height
-	}
-	maxStart := height - thumbHeight
-	start := 0
-	if maxStart > 0 {
-		start = int(m.transcriptViewport.ScrollPercent()*float64(maxStart) + 0.5)
-	}
-	for i := start; i < start+thumbHeight && i < height; i++ {
-		rail[i] = lipgloss.NewStyle().Foreground(colorAccent).Render("█")
-	}
-	return rail
+	return m.transcriptViewport.View()
 }
 
 // resizeTranscriptViewport sizes transcriptViewport against footer's
@@ -7858,13 +7851,7 @@ func (m Model) renderTranscriptScrollbar(height int) []string {
 // Update still gets correctly-sized output instead of stale dimensions
 // left over from whenever Update last ran.
 func (m *Model) resizeTranscriptViewport(footer string) {
-	// The transcript renders its own one-column scrollbar when it overflows, so
-	// reserve that column from the viewport content width to keep the scrollbar
-	// visible on the right edge instead of pushing the frame wider.
 	w := m.width
-	if m.transcriptScrollbarVisible() {
-		w--
-	}
 	if w < 0 {
 		w = 0
 	}
