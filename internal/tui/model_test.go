@@ -2436,7 +2436,7 @@ func TestFlushLeftCanvas_ColumnAlignment(t *testing.T) {
 	}{
 		{"header", header, '┌', 'x'},
 		{"body", body, '│', 'h'},
-		{"footer", footer, '└', 'd'}, // "done"
+		{"footer", footer, '└', '✓'}, // successful generic footer
 	} {
 		if got := runeAt(tc.line, 0); got != tc.glyph {
 			t.Errorf("card %s col 0 = %q, want gutter %q (line %q)", tc.name, got, tc.glyph, tc.line)
