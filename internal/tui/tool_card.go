@@ -754,7 +754,10 @@ func toolFooter(toolName, output string, errored bool, cwd string) string {
 		// way — green when N=0, red otherwise.
 		return runBashFooter(output)
 	}
-	return styleCardMeta.Render("done")
+	// A successful generic tool still deserves a visible receipt. Keep the
+	// footer compact, but use the success style and a checkmark so it remains
+	// scannable beside the red error footers.
+	return styleCardOKFooter.Render("✓ done")
 }
 
 // listDirBody parses the f/d/l\tname format the list_dir tool emits
