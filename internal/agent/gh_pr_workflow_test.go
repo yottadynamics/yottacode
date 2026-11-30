@@ -1052,7 +1052,7 @@ func TestGHPRReadTool_DescriptionNudgesAwayFromBash(t *testing.T) {
 	// requires a deliberate test edit.
 	tool := &GHPRReadTool{}
 	desc := tool.Description()
-	for _, want := range []string{"run_bash", "gh pr view", "ONE API call"} {
+	for _, want := range []string{"run_bash", "gh pr view", "gh api", "ONE API call"} {
 		if !strings.Contains(desc, want) {
 			t.Errorf("Description missing nudge phrase %q\nfull description: %s", want, desc)
 		}
@@ -1067,7 +1067,7 @@ func TestGHPRReviewContextTool_DescriptionNudgesAwayFromBash(t *testing.T) {
 	// alternative so the model knows to pick.
 	tool := &GHPRReviewContextTool{}
 	desc := tool.Description()
-	for _, want := range []string{"run_bash", "pr_read", "three API calls"} {
+	for _, want := range []string{"run_bash", "gh api", "pr_read", "three API calls"} {
 		if !strings.Contains(desc, want) {
 			t.Errorf("Description missing nudge phrase %q\nfull description: %s", want, desc)
 		}
