@@ -109,6 +109,21 @@ func TestModelsDevWindowByProvider(t *testing.T) {
 	}
 }
 
+func TestModelsDevLimitsByProvider_MatchesPublisherQualifiedAliases(t *testing.T) {
+	seedModelsDev(t, modelsDevCatalog{
+		"google-vertex": {
+			ID: "google-vertex",
+			Models: map[string]modelsDevModel{
+				"google/gemini-2.5-pro": {Limit: modelsDevLimit{Context: 1_048_576, Output: 65_536}},
+			},
+		},
+	})
+	ctx, out := ModelsDevLimitsByProvider("google-vertex", "gemini-2.5-pro")
+	if ctx != 1_048_576 || out != 65_536 {
+		t.Fatalf("bare alias limits = (%d,%d), want (1048576,65536)", ctx, out)
+	}
+}
+
 // TestModelsDev_EmbeddedFloor proves the committed snapshot resolves
 // windows with NO in-memory cache, NO disk cache, and NO network — the
 // offline-first guarantee.

@@ -17,13 +17,13 @@ func TestRefreshCatalogIncludesVertexModelsDevProviders(t *testing.T) {
 		provider string
 		model    string
 	}{
-		{provider: "google-vertex", model: "gemini-2.5-pro"},
+		{provider: "google-vertex", model: "gemini-2.5-pro-tts"},
 		{provider: "google-vertex-anthropic", model: "claude-sonnet-4-5@20250929"},
 	} {
 		t.Run(tc.provider, func(t *testing.T) {
 			ctx, out := catalog.ModelsDevLimitsByProvider(tc.provider, tc.model)
 			if ctx == 0 || out == 0 {
-				t.Fatalf("models.dev snapshot missing %s/%s limits: context=%d output=%d", tc.provider, tc.model, ctx, out)
+				t.Fatalf("models.dev snapshot missing current %s/%s limits: context=%d output=%d", tc.provider, tc.model, ctx, out)
 			}
 		})
 	}
