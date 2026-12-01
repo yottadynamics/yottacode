@@ -393,6 +393,7 @@ func (m Model) commitModelChoice(chosen string, window int) (Model, tea.Cmd) {
 		m.baseURL = pickerProv.BaseURL
 		m.provider = string(detectKindAsProvider(pickerProv.Kind))
 		m.providerLabel = wizard.CatalogIdentity(pickerProv.Name)
+		m.activeProfile = pickerProv.Name
 		m.opts.Headers = cloneHeaders(pickerProv.Headers)
 		m.apiKey = ""
 		if pickerProv.APIKeyEnv != "" {
@@ -487,7 +488,7 @@ func (m Model) maybeProbeActiveModelWindowCmd() tea.Cmd {
 	if strings.TrimSpace(m.baseURL) == "" {
 		return nil
 	}
-	prov := m.fileCfg.FindProvider(m.fileCfg.Active.Provider)
+	prov := m.fileCfg.FindProvider(m.runningProfileName(m.fileCfg))
 	if prov == nil || !m.shouldProbeWindow(prov.Kind, m.modelName) {
 		return nil
 	}
@@ -778,6 +779,15 @@ func truncateErr(s string, max int) string {
 	return s[:max-1] + "…"
 }
 
+// runningProfileName is the config profile the session is running on, falling
+// back to the saved [active].provider when it isn't tracked.
+func (m Model) runningProfileName(cfg config.Config) string {
+	if m.activeProfile != "" {
+		return m.activeProfile
+	}
+	return cfg.Active.Provider
+}
+
 // providerProfileForModel returns the config.Provider matching the
 // session's current base URL — the profile whose models the picker
 // should list. Falls back to a synthesized "ad-hoc" provider so the
@@ -785,6 +795,15 @@ func truncateErr(s string, max int) string {
 // only --model + --base-url and no [[providers]] entry.
 func (m Model) providerProfileForModel() config.Provider {
 	cfg := loadConfigForCommand(m)
+	// The profile the session is actually running on wins: advisor routing can
+	// run it on a provider other than [active].provider, and several profiles
+	// (e.g. the NIM ones) can share one base URL, so URL matching alone can
+	// pick the wrong one.
+	if m.activeProfile != "" {
+		if running := cfg.FindProvider(m.activeProfile); running != nil {
+			return *running
+		}
+	}
 	if cfg.Active.Provider != "" {
 		if active := cfg.FindProvider(cfg.Active.Provider); active != nil && active.BaseURL == m.baseURL {
 			return *active

@@ -124,6 +124,15 @@ history when building each request, so a bad call can no longer wedge the
 session. **Upgrading resolves it.** If a session started on an older build is
 still stuck, begin a new session to drop the already-poisoned history.
 
+### The same message with no tool involved (NVIDIA NIM)
+
+A bare `✗ unexpected end of JSON input` that ends a turn before any tool runs
+means the provider's stream contained an SSE event with no data (a blank line,
+an empty `data:` line or a `: keepalive` comment). NIM does this on some models.
+yottacode now drops data-less SSE events before parsing, so **upgrading resolves
+it**; no config change is needed. A `410 Gone` from NIM is a different problem:
+the model id has been retired, so pick a live one in `/model`.
+
 ## Sandboxed tests cannot resolve DNS or execute Go test binaries
 
 If sandboxed `run_tests` fails with `lookup proxy.golang.org on [::1]:53` (or a

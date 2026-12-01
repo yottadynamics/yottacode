@@ -86,7 +86,9 @@ type Config struct {
 	// generic dispatch tag (Provider). Populated by Run() from the
 	// loaded config; leave empty when no profile is matched and the
 	// renderer falls back to Provider.
-	ProviderLabel          string
+	ProviderLabel string
+	// ActiveProfile is the config profile name serving the startup model.
+	ActiveProfile          string
 	ReasoningEffort        string
 	EnableWebSearch        bool
 	DisableWebSearch       bool
@@ -219,7 +221,12 @@ type Model struct {
 	// separate from `provider` because that field is the
 	// adapter-dispatch tag (ProviderOverride) and changing it
 	// breaks dispatch routing.
-	providerLabel          string
+	providerLabel string
+	// activeProfile is the config profile name ([[providers]].name) the running
+	// session is actually using. It can differ from [active].provider when advisor
+	// routing starts or switches the session onto another provider, so pickers that
+	// mark "the active provider" read this, not the saved config.
+	activeProfile          string
 	reasoningEffort        string
 	enableWebSearch        bool
 	disableWebSearch       bool
@@ -1310,6 +1317,7 @@ func New(parent context.Context, c Config) Model {
 		apiKey:                 c.APIKey,
 		provider:               c.Provider,
 		providerLabel:          c.ProviderLabel,
+		activeProfile:          c.ActiveProfile,
 		reasoningEffort:        c.ReasoningEffort,
 		enableWebSearch:        c.EnableWebSearch,
 		disableWebSearch:       c.DisableWebSearch,

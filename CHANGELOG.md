@@ -23,6 +23,29 @@ worktree-dispatcher-ga
   workflow runs real pandoc/weasyprint/poppler create-then-read round trips
   for docx and pdf.
 
+- **NVIDIA NIM no longer ends turns with `unexpected end of JSON input`.**
+  Chat Completions providers can send SSE events with no data payload (a stray
+  blank line, an empty `data:` line or a `: keepalive` comment, all legal per
+  the SSE spec). The OpenAI SDK parsed every event as JSON, so one of these
+  failed the whole turn with a bare error and no tool involved. Data-less events
+  are now dropped from the stream before the SDK sees them; events with data
+  pass through unchanged.
+- **Advisor routing: the session now starts on the advisor's provider, not just
+  its model.** With `[router]` on, a new session runs on the advisor model but
+  kept `[active].provider`'s base URL, API key, headers and kind. The status bar
+  showed e.g. `gpt-5.6-sol · nvidia-nim`, `/effort` rebuilt the main adapter
+  against the wrong endpoint with the wrong key, and subagent pricing and the
+  session's recorded provider used the wrong provider. `agentruntime` now adopts
+  the advisor's provider profile at startup, so the TUI, `yottacode -p` and ACP
+  all agree.
+- **Provider label and pickers follow the provider the session is running on.**
+  Switching between the advisor and implementer roles updates the status-bar
+  provider label. `/provider` marks the running provider, `/model` opens on its
+  models, `/model list` lists them, and the startup context-window probe targets
+  it, instead of using the saved `[active].provider`, which can differ under
+  advisor routing and is ambiguous between profiles that share a base URL (the
+  NIM profiles).
+
 ### Added
 
 

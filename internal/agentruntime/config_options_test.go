@@ -11,6 +11,7 @@ import (
 
 	"github.com/BurntSushi/toml"
 
+	"github.com/yottadynamics/yottacode/internal/cli"
 	"github.com/yottadynamics/yottacode/internal/config"
 )
 
@@ -391,4 +392,65 @@ func TestSetAdvisorRouting_TogglesAgentToolWiringOnly(t *testing.T) {
 	if rt.Adapter != mainAdapterBefore {
 		t.Error("SetAdvisorRouting must never touch the main conversation's adapter")
 	}
+}
+
+// With advisor routing the session starts on the advisor's MODEL; every other
+// provider-scoped field in rt.ChatOptions (and what is derived from it) must
+// follow, or /effort rebuilds, pricing and the session record address the
+// advisor's model on [active]'s endpoint with [active]'s key.
+func TestBuild_AdvisorStartupAdoptsAdvisorProviderProfile(t *testing.T) {
+	spec := newTestSpec(t)
+	spec.ChatOptions.Provider = "active-prov"
+	spec.ChatOptions.APIKey = "active-key"
+	spec.ChatOptions.ProviderKind = "openai"
+	spec.ChatOptions.Headers = map[string]string{"Stale": "x"}
+
+	cfg := config.Default()
+	cfg.Active.Provider = "active-prov"
+	cfg.Providers = []config.Provider{
+		{Name: "active-prov", Kind: "openai", BaseURL: spec.ChatOptions.BaseURL, APIKeyEnv: "ACTIVE_KEY",
+			DefaultModel: "test-model", Models: []config.Model{{Name: "test-model"}}},
+		{Name: "advisor-prov", Kind: "openai", BaseURL: "http://127.0.0.1:0/advisor/v1", APIKeyEnv: "ADVISOR_KEY",
+			Headers:      map[string]string{"X-Role": "advisor"},
+			DefaultModel: "advisor-model",
+			Models:       []config.Model{{Name: "advisor-model", Tier: "expensive"}, {Name: "impl-model", Tier: "cheap"}}},
+	}
+	cfg.Router.Mode = config.RouterModeAuto
+	cfg.Router.AdvisorModel = "advisor-prov:advisor-model"
+	cfg.Router.ImplementerModel = "advisor-prov:impl-model"
+	t.Setenv("ACTIVE_KEY", "active-key")
+	t.Setenv("ADVISOR_KEY", "advisor-key")
+	writeTestConfig(t, cfg)
+	spec.SupportsLiveRouterToggle = true
+
+	rt := mustBuild(t, spec)
+	if rt.Model != "advisor-model" {
+		t.Fatalf("rt.Model = %q, want advisor-model", rt.Model)
+	}
+	o := rt.ChatOptions
+	if o.Provider != "advisor-prov" || o.BaseURL != "http://127.0.0.1:0/advisor/v1" || o.APIKey != "advisor-key" || o.Headers["X-Role"] != "advisor" || len(o.Headers) != 1 {
+		t.Fatalf("ChatOptions not on advisor profile: provider=%q base=%q key=%q headers=%v", o.Provider, o.BaseURL, o.APIKey, o.Headers)
+	}
+	if rt.Session.Provider != "advisor-prov" {
+		t.Errorf("session provider = %q, want advisor-prov", rt.Session.Provider)
+	}
+	if rt.AgentTool.PricingBaseURL != "http://127.0.0.1:0/advisor/v1" {
+		t.Errorf("PricingBaseURL = %q, want the advisor's base URL", rt.AgentTool.PricingBaseURL)
+	}
+}
+
+func TestAdoptProviderProfile_StaleRefLeavesOptsAlone(t *testing.T) {
+	opts := cliChatOptionsForTest()
+	cfg := config.Default()
+	for _, ref := range []string{"", "ghost:model", "not-a-ref"} {
+		got := opts
+		adoptProviderProfile(&got, cfg, ref)
+		if got.BaseURL != opts.BaseURL || got.APIKey != opts.APIKey || got.Provider != opts.Provider {
+			t.Errorf("ref %q mutated opts: %+v", ref, got)
+		}
+	}
+}
+
+func cliChatOptionsForTest() cli.ChatOptions {
+	return cli.ChatOptions{Provider: "p", BaseURL: "http://x", APIKey: "k", ProviderKind: "openai"}
 }

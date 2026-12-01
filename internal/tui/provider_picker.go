@@ -136,6 +136,11 @@ func (m *Model) openProviderPicker(initialMode ...providerPickerMode) {
 		providers:      append([]config.Provider(nil), cfg.Providers...),
 		activeProvider: cfg.Active.Provider,
 	}
+	if m.activeProfile != "" {
+		// The running session's profile beats the saved [active].provider:
+		// advisor routing can run the session on a different provider.
+		st.activeProvider = m.activeProfile
+	}
 	if st.activeProvider == "" {
 		// Fall back to whichever profile matches the running base URL.
 		st.activeProvider = profileForActiveBaseURL(cfg, m.baseURL)

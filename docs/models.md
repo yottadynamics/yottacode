@@ -108,6 +108,14 @@ advisor and implementer, but new writes use the role-named keys.
 Reasoning effort is session-wide: set it with `/effort` or
 `--reasoning-effort`, not with per-role router fields.
 
+The advisor and implementer can live on different providers than
+`[active].provider`. A routed session starts on the advisor's provider, and
+the status bar, `/provider`, `/model` and `/model list` follow the provider the
+session is **running on** (it moves when plan mode or auto mode switches roles),
+not the saved `[active].provider`. Nothing is written to `config.toml` by these
+role switches; `/provider use` and picking a model in `/model` still persist
+their choice as before.
+
 ### Failover chains
 
 Each slot can be a **failover chain** instead of a single model — give it

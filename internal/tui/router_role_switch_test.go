@@ -37,16 +37,17 @@ func TestSwitchActiveModelToRouterRole_AdvisorAndImplementer(t *testing.T) {
 		t.Fatalf("session: %v", err)
 	}
 	m := Model{
-		parentCtx:    context.Background(),
-		modelName:    "gpt-4o-mini",
-		baseURL:      "https://api.openai.com/v1",
-		provider:     "openai",
-		apiKey:       "openai-key",
-		cfg:          agent.LoopConfig{Adapter: implementer, Registry: reg},
-		subagentTool: &agent.AgentTool{Adapter: implementer},
-		sess:         sess,
-		transcript:   &strings.Builder{},
-		routerMode:   config.RouterModeAuto,
+		parentCtx:     context.Background(),
+		modelName:     "gpt-4o-mini",
+		baseURL:       "https://api.openai.com/v1",
+		provider:      "openai",
+		providerLabel: "nvidia-nim", // stale label from a previous provider
+		apiKey:        "openai-key",
+		cfg:           agent.LoopConfig{Adapter: implementer, Registry: reg},
+		subagentTool:  &agent.AgentTool{Adapter: implementer},
+		sess:          sess,
+		transcript:    &strings.Builder{},
+		routerMode:    config.RouterModeAuto,
 		router: &cli.RouterAdapters{
 			Advisor:          advisor,
 			AdvisorModel:     "claude-opus-4-6",
@@ -70,6 +71,12 @@ func TestSwitchActiveModelToRouterRole_AdvisorAndImplementer(t *testing.T) {
 	if m.provider != "anthropic" || m.baseURL != "https://api.anthropic.com" || m.apiKey != "anthropic-key" {
 		t.Fatalf("provider fields after advisor switch = (%q, %q, %q)", m.provider, m.baseURL, m.apiKey)
 	}
+	if m.activeProfile != "anthropic" {
+		t.Fatalf("activeProfile after advisor switch = %q, want anthropic", m.activeProfile)
+	}
+	if m.providerLabel != "anthropic" {
+		t.Fatalf("status-bar providerLabel after advisor switch = %q, want anthropic", m.providerLabel)
+	}
 	if m.opts.Headers["X-Role"] != "advisor" {
 		t.Fatalf("advisor headers = %#v", m.opts.Headers)
 	}
@@ -92,6 +99,9 @@ func TestSwitchActiveModelToRouterRole_AdvisorAndImplementer(t *testing.T) {
 	}
 	if m.provider != "openai" || m.baseURL != "https://api.openai.com/v1" || m.apiKey != "openai-key" {
 		t.Fatalf("provider fields after implementer switch = (%q, %q, %q)", m.provider, m.baseURL, m.apiKey)
+	}
+	if m.providerLabel != "openai" {
+		t.Fatalf("status-bar providerLabel after implementer switch = %q, want openai", m.providerLabel)
 	}
 	if len(m.opts.Headers) != 0 {
 		t.Fatalf("advisor headers leaked to implementer: %#v", m.opts.Headers)
