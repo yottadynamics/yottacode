@@ -413,7 +413,7 @@ func TestLoop_ExitWarning(t *testing.T) {
 	}
 	first := strings.SplitN(stripANSI(box), "\n", 2)[0]
 	if strings.Contains(first, "×") {
-		t.Fatalf("loop exit confirmation should not include a mouse-only close glyph, got %q", first)
+		t.Fatalf("loop exit confirmation should not include a close glyph, got %q", first)
 	}
 	out, cmd = m.updateLoopExitConfirm(tea.KeyPressMsg{Code: tea.KeyEnter})
 	m = out.(Model)

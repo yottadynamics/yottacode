@@ -646,18 +646,14 @@ func (m Model) commitSessionsExport() (Model, tea.Cmd) {
 // renderSessionsPicker dispatches to the per-mode renderer and stitches the
 // footer. Mirrors renderProviderPicker's layout so the two pickers feel like
 // the same UI.
-func renderSessionsPicker(p *sessionsPickerState, width int, hits ...*pickerHits) string {
-	var h *pickerHits
-	if len(hits) > 0 {
-		h = hits[0]
-	}
+func renderSessionsPicker(p *sessionsPickerState, width int) string {
 	var body, footerText string
 	switch p.mode {
 	case sessionsMenuMode:
-		body = renderSessionsMenu(p, width, h)
+		body = renderSessionsMenu(p, width)
 		footerText = "↵ confirm · esc cancel · ↑↓ navigate"
 	case sessionsLoadListMode:
-		body = renderSessionsList(p, "Load session", loadListDescription(p), width, h)
+		body = renderSessionsList(p, "Load session", loadListDescription(p), width)
 		state := "off"
 		if p.summarized {
 			state = "on"
@@ -672,14 +668,14 @@ func renderSessionsPicker(p *sessionsPickerState, width int, hits ...*pickerHits
 		footerText = fmt.Sprintf("↵ resume · ctrl+s toggle summarized (%s) · esc back", state)
 	case sessionsRenameListMode:
 		body = renderSessionsList(p, "Rename session",
-			"Pick a session to label. The current session is marked ✓.", width, h)
+			"Pick a session to label. The current session is marked ✓.", width)
 		footerText = "↵ rename · esc back · ↑↓ navigate"
 	case sessionsRenameInputMode:
 		body = renderSessionsRenameInput(p, width)
 		footerText = "↵ save · esc back"
 	case sessionsExportListMode:
 		body = renderSessionsList(p, "Export session",
-			"Pick a session to export. Use .md for transcript or .jsonl for the structured log. The current session is marked ✓.", width, h)
+			"Pick a session to export. Use .md for transcript or .jsonl for the structured log. The current session is marked ✓.", width)
 		footerText = "↵ export · esc back · ↑↓ navigate"
 	case sessionsExportInputMode:
 		body = renderSessionsExportInput(p, width)
@@ -692,14 +688,12 @@ func renderSessionsPicker(p *sessionsPickerState, width int, hits ...*pickerHits
 	return body + "\n\n" + footer
 }
 
-func renderSessionsMenu(p *sessionsPickerState, width int, h *pickerHits) string {
+func renderSessionsMenu(p *sessionsPickerState, width int) string {
 	var b strings.Builder
 	b.WriteString(renderMenuHeader("Sessions",
 		"Resume, rename, or export a saved session.", width))
 	b.WriteString("\n")
 	for i, item := range p.menuItems {
-		row := strings.Count(b.String(), "\n")
-		h.row(row, i)
 		b.WriteString(renderMenuItem(menuItemOpts{
 			Label:      item.Label,
 			LabelWidth: 10,
@@ -736,7 +730,7 @@ func (p *sessionsPickerState) ensureListCursorVisible() {
 // export. Each row: id-or-name (label column) · model · N msgs · relative age.
 // The footer note "showing the N most recent" sits under the rows so users know
 // /recall is the path for older sessions.
-func renderSessionsList(p *sessionsPickerState, title, description string, width int, h *pickerHits) string {
+func renderSessionsList(p *sessionsPickerState, title, description string, width int) string {
 	var b strings.Builder
 	b.WriteString(renderMenuHeader(title, description, width))
 	b.WriteString("\n")
@@ -749,8 +743,6 @@ func renderSessionsList(p *sessionsPickerState, title, description string, width
 	end := min(p.listOffset+sessionsPageSize, len(p.sessions))
 	for i := p.listOffset; i < end; i++ {
 		s := p.sessions[i]
-		row := strings.Count(b.String(), "\n")
-		h.row(row, i)
 		b.WriteString(renderMenuItem(menuItemOpts{
 			Label:      sessionPickerLabel(s),
 			LabelWidth: sessionsLabelWidth,

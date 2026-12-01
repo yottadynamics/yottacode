@@ -377,8 +377,8 @@ const inspectToolsToggle = "\x00toggle"
 
 // inspectGutter is the two-column left gutter shared by the tool and turn
 // tables: ▸ on the selected row, ● on an active tool filter, and a dim › on
-// every other row to show it is selectable (↵). Keyboard-only: the TUI has no
-// mouse support. dim is the pre-rendered "› " gutter: styling it per row is
+// every other row to show it is selectable (↵). The table is keyboard-driven.
+// dim is the pre-rendered "› " gutter: styling it per row is
 // the hottest part of a redraw on a long session, so renderInspect builds it
 // once per pass.
 func inspectGutter(dim string, selected, filtered bool) string {

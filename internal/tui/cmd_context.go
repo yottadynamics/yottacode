@@ -119,9 +119,8 @@ func (m Model) contextReportMaxScrollOffset() int {
 }
 
 // windowedContextReportBody returns the visible slice of /context plus a scroll
-// hint when the full report would overflow the terminal. Keeping the popup
-// height stable prevents mouse clicks on the body from falling through to the
-// generic static-popup dismissal path while users scroll.
+// hint when the full report would overflow the terminal. The stable popup
+// height keeps keyboard paging visually consistent while users scroll.
 func (m Model) windowedContextReportBody() string {
 	if m.contextReportBody == "" {
 		return m.contextReportBody
@@ -135,7 +134,7 @@ func (m Model) windowedContextReportBody() string {
 	offset := min(max(m.contextReportScrollOffset, 0), total-visible)
 	end := min(total, offset+visible)
 	shown := strings.Join(allLines[offset:end], "\n")
-	hint := fmt.Sprintf("── %d-%d of %d lines · wheel/click ↑↓ · PgUp/PgDn ──", offset+1, end, total)
+	hint := fmt.Sprintf("── %d-%d of %d lines · ↑↓ · PgUp/PgDn ──", offset+1, end, total)
 	return shown + "\n" + styleHint.Render(hint)
 }
 

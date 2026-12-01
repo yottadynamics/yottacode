@@ -594,11 +594,7 @@ func (p *inspectPickerState) ensureCursorVisible() {
 	p.offset = min(max(p.offset, 0), maxOffset)
 }
 
-func renderInspectPicker(p *inspectPickerState, width int, hits ...*pickerHits) string {
-	var h *pickerHits
-	if len(hits) > 0 {
-		h = hits[0]
-	}
+func renderInspectPicker(p *inspectPickerState, width int) string {
 	var b strings.Builder
 	b.WriteString(renderMenuHeader("Inspect session", "Pick a recent session to inspect without resuming it. The live session is marked ✓.", width))
 	b.WriteString("\n")
@@ -614,9 +610,6 @@ func renderInspectPicker(p *inspectPickerState, width int, hits ...*pickerHits) 
 		end := min(p.offset+sessionsPageSize, len(p.rows))
 		for i := p.offset; i < end; i++ {
 			row := p.rows[i]
-			if h != nil {
-				h.row(strings.Count(b.String(), "\n"), i)
-			}
 			label := sessionPickerLabel(row.info)
 			if row.live {
 				label = "Current live session"

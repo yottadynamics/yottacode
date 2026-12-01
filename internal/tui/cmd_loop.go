@@ -786,8 +786,7 @@ func (m Model) loopListMaxScrollOffset() int {
 }
 
 // windowedLoopListPanel windows the bare-/loop status panel so many active
-// loops remain inspectable without leaking clicks or wheel events through a
-// popup taller than the terminal.
+// loops remain inspectable without exceeding the terminal height.
 func (m Model) windowedLoopListPanel() string {
 	panel := m.renderLoopListPanel()
 	if panel == "" {
@@ -802,7 +801,7 @@ func (m Model) windowedLoopListPanel() string {
 	offset := min(max(m.loopListScrollOffset, 0), total-visible)
 	end := min(total, offset+visible)
 	shown := strings.Join(allLines[offset:end], "\n")
-	hint := fmt.Sprintf("── %d-%d of %d lines · wheel/click ↑↓ · PgUp/PgDn ──", offset+1, end, total)
+	hint := fmt.Sprintf("── %d-%d of %d lines · ↑↓ · PgUp/PgDn ──", offset+1, end, total)
 	return shown + "\n" + styleHint.Render(hint)
 }
 
@@ -955,11 +954,7 @@ func requestGracefulExit(m Model) (tea.Model, tea.Cmd) {
 	return requestWorktreeAwareGracefulExit(m)
 }
 
-func renderLoopExitConfirm(m Model, hits ...*pickerHits) string {
-	var h *pickerHits
-	if len(hits) > 0 {
-		h = hits[0]
-	}
+func renderLoopExitConfirm(m Model) string {
 	var b strings.Builder
 	b.WriteString(styleAssistantHeader.Render("Active loops will stop on exit"))
 	b.WriteString("\nThese local loops end when you exit — they do not run in the background:\n\n")
@@ -970,8 +965,6 @@ func renderLoopExitConfirm(m Model, hits ...*pickerHits) string {
 	b.WriteString("\n")
 	options := []string{"Exit anyway", "Stay"}
 	for i, opt := range options {
-		row := strings.Count(b.String(), "\n")
-		h.row(row, i)
 		cursor := "  "
 		if i == m.loopExitConfirmCursor {
 			cursor = "❯ "

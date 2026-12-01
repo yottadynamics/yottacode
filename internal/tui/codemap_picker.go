@@ -458,11 +458,7 @@ func (p *codeMapPickerState) clampCursor() {
 	}
 }
 
-func renderCodeMapPicker(p *codeMapPickerState, width int, hits ...*pickerHits) string {
-	var h *pickerHits
-	if len(hits) > 0 {
-		h = hits[0]
-	}
+func renderCodeMapPicker(p *codeMapPickerState, width int) string {
 	if p == nil {
 		return styleEmpty.Render("(code map unavailable)")
 	}
@@ -518,8 +514,6 @@ func renderCodeMapPicker(p *codeMapPickerState, width int, hits ...*pickerHits) 
 		if row.label != "" {
 			desc = row.label + " · " + desc
 		}
-		bodyRow := strings.Count(b.String(), "\n")
-		h.row(bodyRow, i)
 		b.WriteString(renderMenuItem(menuItemOpts{Label: label, LabelWidth: labelWidth, Desc: desc, Cursor: i == p.cursor}))
 		b.WriteString("\n")
 	}

@@ -41,7 +41,7 @@ yottacode
 
 The TUI is best for multi-turn coding work. It provides streaming output, slash commands, approval modals, session controls, and inline scrollback.
 
-Fresh sessions open on a welcome card. Hover an action to select it, click to activate it, or use the shortcut shown at the right edge of the row. The cmdline placeholder invites users to build anything; clicking the cmdline briefly brightens the existing border color so the terminal UI feels focusable:
+Fresh sessions open on a keyboard-driven welcome card. Use the shortcut shown at the right edge of each row; the cmdline placeholder invites users to build anything:
 
 - `Ctrl+W` — New worktree
 - `Ctrl+R` — Resume session

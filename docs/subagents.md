@@ -445,8 +445,8 @@ run) and collapses to nothing when nothing is running.
 Press **Tab** to focus the dock (when no completion palette is open and a
 subagent is running): `↑`/`↓` (or `k`/`j`) move between subagents, `Enter`
 opens the selected one's transcript in the pager, `Esc` returns to the
-cmdline. It's keyboard-only by design — yottacode doesn't capture the mouse,
-so terminal text selection / copy-paste keeps working.
+cmdline. It's keyboard-only by design; wheel input is reserved for the transcript
+and explicitly supported preview surfaces, never for activating dock controls.
 
 ## Transcripts
 

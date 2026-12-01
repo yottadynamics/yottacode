@@ -6,7 +6,7 @@ Type `/` in the TUI to open the slash-command palette. The palette filters as yo
 
 | Command | Args | What it does |
 |---|---|---|
-| `/help` | — | List all commands in a scrollable popup. Use wheel, ↑/↓, PgUp/PgDn, Home/End to scroll; Esc or the `×` closes it. |
+| `/help` | — | List all commands in a scrollable popup. Use ↑/↓, PgUp/PgDn, Home/End to scroll; Esc closes it. |
 | `/quit` | — | Exit yottacode |
 | `/clear` | — | Save the current session and start a fresh one |
 | `/map` | `[query]` | Open the experimental code map. `/map here` shows a ranked suggested-context list — changed files, their direct import neighbors, likely tests, and likely docs — with `a` to attach every listed file as an `@path` ref in one keystroke; Enter inserts one selected file/symbol the same way. Filtering to an exact directory (e.g. `/map internal/codemap`) renders a subsystem overview (entry points, public surface, core types, tests, key dependencies) instead of a flat list. Other modes stay under the same command: `/map deps <path>`, `/map dependents <path>`, `/map impact [--depth N\|all] <path>` (proximity-ranked, includes likely tests/docs), `/map cycles [path]`, and `/map diagram [--export <path>] [path]` (`--export` writes the full, untruncated diagram to disk). Enable with `--experimental code_map`. |
@@ -656,5 +656,5 @@ The TUI shows a compact contextual `keys · …` hint row above the cmdline afte
 
 Bracketed paste is normalized before it reaches the input: CR/CRLF line endings become LF, large or multi-line text is collapsed behind a `[Pasted text #N: …]` marker and expanded on submit, and a trailing transport newline is trimmed so paste summaries do not count a phantom blank line.
 
-Use the mouse wheel, `PgUp`/`PgDn`, and `Ctrl+Home`/`Ctrl+End` for transcript movement. Other mouse gestures are intentionally disabled: clicks, hover, drag selection, popup controls, approval decisions, and cmdline focus all stay keyboard/native-terminal owned. When transcript history overflows the frame, a slim right-edge scrollbar shows the current position. Approval and plan modals still leave wheel scrolling available for the transcript so long previews remain readable before you decide. Static scrollable popups such as `/usage` and `/inspect` use keyboard scrolling (↑/↓, PgUp/PgDn, Home/End where shown) rather than mouse controls.
+Use the mouse wheel, `PgUp`/`PgDn`, and `Ctrl+Home`/`Ctrl+End` for transcript movement. Mouse support is wheel-only: yottacode does not handle clicks, hover, drag selection, popup controls, approval decisions, or cmdline focus. Terminal text selection may require the terminal's bypass modifier (commonly Shift-drag) while wheel reporting is active. When transcript history overflows the frame, a slim right-edge scrollbar shows the current position. Long ordinary approval previews and memory browsing also support the wheel; decisions and all other controls remain keyboard-only. Static scrollable popups such as `/usage` and `/inspect` use keyboard scrolling (↑/↓, PgUp/PgDn, Home/End where shown).
 

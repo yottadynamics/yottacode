@@ -43,10 +43,8 @@ func renderPopupBox(body string, width ...int) string {
 	return style.Render(body)
 }
 
-// popupOrigin returns the screen (x,y) composePopup places box at — the
-// single formula both the compositor and every mouse click handler
-// (mouse.go) use, so a click handler's idea of "where the popup is" can
-// never drift from what was actually drawn.
+// popupOrigin returns the screen coordinates where composePopup places box.
+// Wheel-only approval scrolling reuses this geometry to identify the card.
 func (m Model) popupOrigin(box string) (x, y int) {
 	bw, bh := lipgloss.Width(box), lipgloss.Height(box)
 	return max((m.width-bw)/2, 0), max((m.height-bh)/2, 0)

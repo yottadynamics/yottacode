@@ -159,7 +159,7 @@ func TestSessionsListPagesRows(t *testing.T) {
 	if m.sessionsPicker.listOffset == 0 {
 		t.Fatal("page down should advance the visible sessions page")
 	}
-	rendered := renderSessionsList(m.sessionsPicker, "Load session", "Pick one.", 120, &pickerHits{})
+	rendered := renderSessionsList(m.sessionsPicker, "Load session", "Pick one.", 120)
 	if strings.Contains(rendered, testSessionID(0)) {
 		t.Fatalf("paged sessions picker should not render first-page rows:\n%s", rendered)
 	}

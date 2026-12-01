@@ -454,11 +454,7 @@ func handleSkillsMenuUpdateDone(m Model, msg skillsMenuUpdateDoneMsg) (Model, te
 // renderSkillsMenu draws the overlay. Two layouts — list and install
 // prompt — share the same header so the user always knows which
 // overlay they're in.
-func renderSkillsMenu(state *skillsMenuState, width int, hits ...*pickerHits) string {
-	var h *pickerHits
-	if len(hits) > 0 {
-		h = hits[0]
-	}
+func renderSkillsMenu(state *skillsMenuState, width int) string {
 	var b strings.Builder
 	b.WriteString(renderMenuHeader(
 		"Skills",
@@ -501,8 +497,6 @@ func renderSkillsMenu(state *skillsMenuState, width int, hits ...*pickerHits) st
 			}
 		}
 		for i, sk := range state.uninstallRows {
-			row := strings.Count(b.String(), "\n")
-			h.row(row, i)
 			label := sk.Name + strings.Repeat(" ", maxName-len(sk.Name)) +
 				"  [" + string(sk.Source) + "]"
 			b.WriteString(renderMenuItem(menuItemOpts{
@@ -527,8 +521,6 @@ func renderSkillsMenu(state *skillsMenuState, width int, hits ...*pickerHits) st
 		}
 	}
 	for i, it := range state.items {
-		row := strings.Count(b.String(), "\n")
-		h.row(row, i)
 		b.WriteString(renderMenuItem(menuItemOpts{
 			Label:      it.label,
 			LabelWidth: maxLabel,

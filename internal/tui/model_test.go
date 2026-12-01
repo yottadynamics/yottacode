@@ -2725,18 +2725,6 @@ func TestModel_InputBoxCapsAt120OnWideTerminal(t *testing.T) {
 	}
 }
 
-func TestModel_MouseEventDoesNotPanic(t *testing.T) {
-	// In inline mode the terminal owns scrollback; the model treats mouse
-	// wheel as a no-op. This test just guards against a panic regression.
-	m := newTestModel(t)
-	defer func() {
-		if r := recover(); r != nil {
-			t.Errorf("mouse handler panicked: %v", r)
-		}
-	}()
-	m, _ = applyMsg(m, tea.MouseWheelMsg{Button: tea.MouseWheelDown})
-}
-
 // User block renders with the same chevron prompt as the live input bar on
 // the first row. Hard-newline continuations indent under that prompt so a
 // paste does not look like several independent submissions.

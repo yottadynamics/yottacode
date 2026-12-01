@@ -99,11 +99,7 @@ func (m Model) permissionsRowPath(idx int) string {
 // supplies the single rounded border and composePopup does the
 // centering, so adding either here would read as "modal floating on a
 // modal".
-func renderPermissionsOverlay(m Model, hits ...*pickerHits) string {
-	var h *pickerHits
-	if len(hits) > 0 {
-		h = hits[0]
-	}
+func renderPermissionsOverlay(m Model) string {
 	global := ""
 	shared := ""
 	local := ""
@@ -138,8 +134,6 @@ func renderPermissionsOverlay(m Model, hits ...*pickerHits) string {
 		b.WriteString("\n")
 	}
 	for i, row := range rows {
-		rowLine := strings.Count(b.String(), "\n")
-		h.row(rowLine, i)
 		path := truncateDisplayMiddle(row.Path, width-13)
 		b.WriteString(renderMenuItem(menuItemOpts{
 			Label:      row.Label,

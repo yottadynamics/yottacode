@@ -38,11 +38,7 @@ const (
 	approvalModalMaxInnerWidth = 96
 )
 
-func renderApprovalModal(m Model, hits ...*pickerHits) string {
-	var h *pickerHits
-	if len(hits) > 0 {
-		h = hits[0]
-	}
+func renderApprovalModal(m Model) string {
 	body := approvalBodyFor(m)
 
 	// Expand tabs to spaces so width measurement matches what the
@@ -124,9 +120,7 @@ func renderApprovalModal(m Model, hits ...*pickerHits) string {
 			bodyLines = append(bodyLines, "")
 		}
 		for _, line := range hotkeyLines {
-			row := len(bodyLines)
 			bodyLines = append(bodyLines, line)
-			registerBracketHotkeys(h, row, ansi.Strip(line))
 		}
 	}
 

@@ -6,7 +6,6 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
-	"github.com/charmbracelet/x/ansi"
 
 	"github.com/yottadynamics/yottacode/internal/agent"
 	"github.com/yottadynamics/yottacode/internal/config"
@@ -274,11 +273,7 @@ func commitSandboxMode(m Model, mode sandboxMode) (Model, tea.Cmd) {
 
 // renderSandboxPicker draws the three-row mode menu plus podman/image
 // detection status and the highlighted row's description.
-func renderSandboxPicker(p *sandboxPickerState, width int, hits ...*pickerHits) string {
-	var h *pickerHits
-	if len(hits) > 0 {
-		h = hits[0]
-	}
+func renderSandboxPicker(p *sandboxPickerState, width int) string {
 	cursorArrow := lipgloss.NewStyle().Foreground(colorSuccess).Bold(true).Render("❯ ")
 	var b strings.Builder
 	// "podman" is hardcoded, not derived from config — it's the only
@@ -294,8 +289,6 @@ func renderSandboxPicker(p *sandboxPickerState, width int, hits ...*pickerHits) 
 	b.WriteString("\n")
 
 	for mode := sandboxMode(0); mode < sandboxModeCount; mode++ {
-		row := strings.Count(b.String(), "\n")
-		h.row(row, int(mode))
 		marker := "  "
 		labelText := sandboxModeLabelFor(mode, mode != sandboxModeOff && !p.sandboxActive && p.configured != sandboxModeOff)
 		label := stylePaletteItem.Render(labelText)
@@ -336,12 +329,8 @@ func renderSandboxPicker(p *sandboxPickerState, width int, hits ...*pickerHits) 
 		}
 	}
 	b.WriteString("\n")
-	actionsRow := strings.Count(b.String(), "\n")
 	apply := "[A] Apply selection"
 	cancel := "[Esc] Close"
-	if h != nil {
-		h.hotkeySpan(actionsRow, 0, ansi.StringWidth(apply), "a")
-	}
 	b.WriteString(styleHint.Render(apply + "   " + cancel))
 	b.WriteByte('\n')
 	if p.note != "" {

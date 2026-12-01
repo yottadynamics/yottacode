@@ -447,13 +447,9 @@ func openInFileManager(path string) {
 	go func() { _ = cmd.Wait() }()
 }
 
-func renderMemoryPicker(p *memoryPickerState, width int, hits ...*pickerHits) string {
-	var h *pickerHits
-	if len(hits) > 0 {
-		h = hits[0]
-	}
+func renderMemoryPicker(p *memoryPickerState, width int) string {
 	if p.mode == memoryBrowseMode {
-		return renderMemoryBrowse(p, width, h)
+		return renderMemoryBrowse(p, width)
 	}
 	var b strings.Builder
 	b.WriteString(renderMenuHeader("Memory",
@@ -477,8 +473,6 @@ func renderMemoryPicker(p *memoryPickerState, width int, hits ...*pickerHits) st
 		}{"Enable semantic search", "pull an embedding model via Ollama"})
 	}
 	for i, r := range rows {
-		row := strings.Count(b.String(), "\n")
-		h.row(row, i)
 		b.WriteString(renderMenuItem(menuItemOpts{
 			Number:     i + 1,
 			Label:      r.label,
@@ -522,7 +516,7 @@ func memoryBrowseHead(p *memoryPickerState, width int) string {
 	return b.String()
 }
 
-func renderMemoryBrowse(p *memoryPickerState, width int, h *pickerHits) string {
+func renderMemoryBrowse(p *memoryPickerState, width int) string {
 	var b strings.Builder
 	b.WriteString(memoryBrowseHead(p, width))
 	if len(p.entries) == 0 {
@@ -549,8 +543,6 @@ func renderMemoryBrowse(p *memoryPickerState, width int, h *pickerHits) string {
 			if desc == "" {
 				desc = abbrevHome(e.Path)
 			}
-			row := strings.Count(b.String(), "\n")
-			h.row(row, i)
 			b.WriteString(renderMenuItem(menuItemOpts{
 				Label:      label,
 				LabelWidth: 32,
@@ -719,11 +711,7 @@ func (m Model) handleEmbedSetupDone(msg embedSetupDoneMsg) (Model, tea.Cmd) {
 	return m.runMemoryReindex()
 }
 
-func (m Model) renderEmbedSetup(hits ...*pickerHits) string {
-	var h *pickerHits
-	if len(hits) > 0 {
-		h = hits[0]
-	}
+func (m Model) renderEmbedSetup() string {
 	width := m.popupWidth()
 	var b strings.Builder
 	b.WriteString(renderMenuHeader("Enable Semantic Search",
@@ -736,8 +724,6 @@ func (m Model) renderEmbedSetup(hits ...*pickerHits) string {
 	}
 
 	for i, em := range wizard.KnownEmbeddingModels {
-		row := strings.Count(b.String(), "\n")
-		h.row(row, i)
 		b.WriteString(renderMenuItem(menuItemOpts{
 			Number:     i + 1,
 			Label:      em.Name,

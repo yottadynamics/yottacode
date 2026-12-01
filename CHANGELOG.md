@@ -8,6 +8,10 @@ the project uses semantic versioning once it's past `1.0.0`.
 
 worktree-dispatcher-ga
 - Keep `dispatch` and `integrate` behind their experimental opt-in while integration serialization, dirty-state protection, and branch provenance validation harden the feature.
+### Changed
+
+- TUI mouse input is now wheel-only: transcript, memory browse, and long ordinary approval previews remain scrollable while all controls stay keyboard-driven.
+
 ### Fixed
 
 - **Document tools hardening ahead of GA confidence.** `read_document` on

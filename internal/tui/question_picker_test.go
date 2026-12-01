@@ -595,14 +595,14 @@ func TestQuestionNeeded_SkipKeyAnswersWithoutSelection(t *testing.T) {
 	}
 }
 
-func TestQuestionPopup_HasNoMouseCloseGlyph(t *testing.T) {
+func TestQuestionPopup_HasNoCloseGlyph(t *testing.T) {
 	m := setupQuestionModel(t, twoQuestions())
 	body, ok := m.activePopupBody()
 	if !ok {
 		t.Fatalf("question popup should be active")
 	}
 	if strings.Contains(stripANSI(body), "×") {
-		t.Errorf("keyboard-only question popup must not draw the mouse close glyph")
+		t.Errorf("keyboard-only question popup must not draw a close glyph")
 	}
 }
 

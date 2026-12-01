@@ -2,7 +2,6 @@ package tui
 
 import (
 	"fmt"
-	"github.com/charmbracelet/x/ansi"
 	"os"
 	"path/filepath"
 	"strings"
@@ -357,7 +356,7 @@ func TestMemoryPicker_BrowseWindowKeepsCursorVisible(t *testing.T) {
 	if p.entryCursor != 7 || p.browseOffset != 4 {
 		t.Fatalf("cursor/window = %d/%d, want 7/4", p.entryCursor, p.browseOffset)
 	}
-	view := stripANSI(renderMemoryBrowse(p, 80, nil))
+	view := stripANSI(renderMemoryBrowse(p, 80))
 	if strings.Contains(view, "memory-00") || !strings.Contains(view, "memory-07") || strings.Contains(view, "memory-11") {
 		t.Fatalf("browse view does not show the bounded window:\n%s", view)
 	}
@@ -418,43 +417,6 @@ func TestMemoryPicker_BrowsePopupNeverExceedsTerminalHeight(t *testing.T) {
 		// Terminals below ~16 rows bottom out at one entry row; larger ones must fit.
 		if h >= 20 && got > h {
 			t.Errorf("height %d: popup is %d lines tall, exceeds terminal", h, got)
-		}
-	}
-}
-
-func TestMemoryPicker_BrowseWrappedDescriptionsKeepClicksAligned(t *testing.T) {
-	m := newMemoryTestModel(t)
-	entries := []memory.MemoryEntry{
-		{Name: "first", Description: strings.Repeat("wraps across the popup ", 12)},
-		{Name: "second", Description: "short"},
-		{Name: "third", Description: "short"},
-	}
-	m.memoryPicker = &memoryPickerState{mode: memoryBrowseMode, entries: entries}
-	m.memoryPickerOpen = true
-	m, _ = applyMsg(m, tea.WindowSizeMsg{Width: 80, Height: 40})
-	hits := &pickerHits{}
-	box := popupBox(renderMemoryPicker(m.memoryPicker, m.popupWidth(), hits))
-	lines := strings.Split(stripANSI(box), "\n")
-	// An unbounded description makes the popup wider than the terminal, which
-	// the terminal then wraps, desynchronizing hit rows from drawn rows.
-	for _, l := range lines {
-		if w := ansi.StringWidth(l); w > m.width {
-			t.Fatalf("popup line is %d cells wide, terminal is %d: %q", w, m.width, l)
-		}
-	}
-	for idx, name := range []string{"first", "second", "third"} {
-		found := false
-		for _, r := range hits.regions {
-			if r.Kind != hitItem || r.Index != idx {
-				continue
-			}
-			// body row r.Row sits below the top border line.
-			if r.Row+1 < len(lines) && strings.Contains(lines[r.Row+1], name) {
-				found = true
-			}
-		}
-		if !found {
-			t.Errorf("hit row for %q does not land on its rendered line:\n%s", name, strings.Join(lines, "\n"))
 		}
 	}
 }

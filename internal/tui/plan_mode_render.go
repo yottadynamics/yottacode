@@ -167,7 +167,7 @@ func renderPlanFileCard(planPath string) string {
 // Separating body from decision keeps the box small, lets the body
 // persist naturally after the user dismisses the modal, and avoids
 // truncation when the plan is long.
-func renderPlanApprovalCard(width int, hits ...*pickerHits) string {
+func renderPlanApprovalCard(width int) string {
 	hotkeys := stylePlanApprovalHotkey.Render("[A]") + " " +
 		stylePlanApprovalChoice.Render("auto-approval") +
 		"\n" +
@@ -179,7 +179,7 @@ func renderPlanApprovalCard(width int, hits ...*pickerHits) string {
 		"\n" +
 		stylePlanApprovalHotkey.Render("[K]") + " " +
 		stylePlanApprovalChoice.Render("keep planning")
-	return renderPlanDecisionCard(PlanModeIcon+" Approve plan?", "exit_plan_mode", hotkeys, width, hits...)
+	return renderPlanDecisionCard(PlanModeIcon+" Approve plan?", "exit_plan_mode", hotkeys, width)
 }
 
 // renderEnterPlanApprovalCard renders the decision UI for an
@@ -187,24 +187,20 @@ func renderPlanApprovalCard(width int, hits ...*pickerHits) string {
 // user picks whether the session actually switches. Two choices only;
 // deliberately no "always allow" (a derived rule would silently flip
 // modes on every future request, which defeats the handshake).
-func renderEnterPlanApprovalCard(width int, hits ...*pickerHits) string {
+func renderEnterPlanApprovalCard(width int) string {
 	hotkeys := stylePlanApprovalHotkey.Render("[Y]") + " " +
 		stylePlanApprovalChoice.Render("enter plan mode") +
 		"\n" +
 		stylePlanApprovalHotkey.Render("[N]") + " " +
 		stylePlanApprovalChoice.Render("stay in current mode")
-	return renderPlanDecisionCard(PlanModeIcon+" Enter plan mode?", "enter_plan_mode", hotkeys, width, hits...)
+	return renderPlanDecisionCard(PlanModeIcon+" Enter plan mode?", "enter_plan_mode", hotkeys, width)
 }
 
 // renderPlanDecisionCard is the shared bordered-box builder behind the
 // plan-mode decision cards: title on the top-left of the frame, tool
 // name on the top-right, hotkey rows in the body. Kept generic over
 // (title, toolName, hotkeys) so enter and exit render identically.
-func renderPlanDecisionCard(title, toolName, hotkeys string, width int, hits ...*pickerHits) string {
-	var h *pickerHits
-	if len(hits) > 0 {
-		h = hits[0]
-	}
+func renderPlanDecisionCard(title, toolName, hotkeys string, width int) string {
 	capW := capLabeledBoxWidth(width)
 
 	header := stylePlanApprovalTitle.Render(title)
@@ -215,10 +211,8 @@ func renderPlanDecisionCard(title, toolName, hotkeys string, width int, hits ...
 	// border stays visually clean and both labels appear exactly once.
 	bodyLines := []string{labeledBoxIndent + header, ""}
 	for _, line := range hardWrapLabeled(hotkeys, capW) {
-		row := len(bodyLines)
 		indented := labeledBoxIndent + line
 		bodyLines = append(bodyLines, indented)
-		registerBracketHotkeys(h, row, ansi.Strip(indented))
 	}
 	bodyLines = append(bodyLines, "")
 
