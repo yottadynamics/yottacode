@@ -36,16 +36,18 @@ func TestRenderRunBashApproval_CompoundFormatsAllSegments(t *testing.T) {
 	if !strings.Contains(body, "rm -rf") {
 		t.Errorf("body missing second segment: %q", body)
 	}
-	// Compound should number segments.
-	if !strings.Contains(body, "1.") || !strings.Contains(body, "2.") {
-		t.Errorf("body should number segments: %q", body)
+	plain := ansi.Strip(body)
+	// Compound commands read in shell order: no numbered rows, the joining
+	// operator leads each continuation row.
+	if strings.Contains(plain, "1.") || strings.Contains(plain, "(&&)") {
+		t.Errorf("body should not number segments or bracket separators: %q", plain)
 	}
-	// && separator should be labeled.
-	if !strings.Contains(body, "&&") {
-		t.Errorf("body should label && separator: %q", body)
+	rows := strings.Split(plain, "\n")
+	if !strings.HasPrefix(rows[0], " $ ls") {
+		t.Errorf("compound approval should start with the shell prompt: %q", plain)
 	}
-	if !strings.HasPrefix(ansi.Strip(body), "$ ") {
-		t.Errorf("compound approval should start with shell prompt: %q", ansi.Strip(body))
+	if len(rows) < 2 || !strings.HasPrefix(rows[1], "&& rm -rf") {
+		t.Errorf("continuation row should lead with its operator: %q", plain)
 	}
 }
 
@@ -54,13 +56,23 @@ func TestRenderRunBashApproval_DestructiveSegmentMarked(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected ok=true")
 	}
-	// Fixed-width !! marker for destructive risk.
-	if !strings.Contains(body, "!!") {
-		t.Errorf("destructive segment should get a !! marker: %q", body)
+	// No inline !! marker: risk colours the command and the reason sits on
+	// its own line under the segment.
+	plain := ansi.Strip(body)
+	if strings.Contains(plain, "!!") {
+		t.Errorf("destructive segment should not get an inline !! marker: %q", plain)
 	}
-	// Reason text should be present.
-	if !strings.Contains(body, "rm with") {
-		t.Errorf("body should explain why segment is destructive: %q", body)
+	reasonRow := ""
+	for _, row := range strings.Split(plain, "\n") {
+		if strings.Contains(row, "rm with") {
+			reasonRow = row
+		}
+	}
+	if !strings.HasPrefix(strings.TrimSpace(reasonRow), "⚠ rm with") || strings.Contains(reasonRow, "rm -rf") {
+		t.Errorf("reason should be its own row under the segment: %q", plain)
+	}
+	if !strings.Contains(body, "\x1b[") {
+		t.Errorf("destructive segment should be coloured: %q", body)
 	}
 }
 
@@ -90,8 +102,8 @@ func TestRenderRunBashApproval_PipeSeparatorVisualizesCurlIntoShell(t *testing.T
 	if segs != 2 {
 		t.Errorf("curl | sh should split into 2 segments, got %d", segs)
 	}
-	if !strings.Contains(body, "(|)") {
-		t.Errorf("body should label pipe separator: %q", body)
+	if !strings.Contains(ansi.Strip(body), "| sh") {
+		t.Errorf("body should lead the second row with the pipe operator: %q", ansi.Strip(body))
 	}
 	if !strings.Contains(body, "curl") || !strings.Contains(body, "sh") {
 		t.Errorf("body should show both sides of the pipe: %q", body)
@@ -305,7 +317,7 @@ func TestRenderRunBashApproval_MultilineScriptWrapsInsteadOfTruncating(t *testin
 	long := strings.Repeat("abcdefghij", 20)
 	args, _ := json.Marshal(map[string]string{"command": "echo hi\necho " + long})
 	body, _, _ := renderRunBashApproval(string(args), "")
-	plain := strings.ReplaceAll(strings.ReplaceAll(ansi.Strip(body), "\n", ""), " ", "")
+	plain := strings.ReplaceAll(strings.ReplaceAll(strings.ReplaceAll(ansi.Strip(body), "\n", ""), " ", ""), "↳", "")
 	if !strings.Contains(plain, long) || strings.Contains(plain, "…") {
 		t.Errorf("long script line should wrap without losing content: %q", plain)
 	}
@@ -339,5 +351,45 @@ func TestRenderRunBashApproval_LongSensitiveTokenWrapsWithoutEllipsis(t *testing
 		if ansi.StringWidth(line) > 32 {
 			t.Fatalf("line width = %d, want <= 32: %q", ansi.StringWidth(line), line)
 		}
+	}
+}
+
+// Wrapped continuations sit under the code (not under the line number) with a
+// dim "↳", and every source line starts its code in the same column, so a long
+// script reads as numbered lines rather than a jumble of unnumbered fragments.
+func TestRenderRunBashApproval_ScriptWrapAlignsCodeAndMarksContinuations(t *testing.T) {
+	long := strings.Repeat("abcdefghij", 12)
+	cmd := "python3 - <<'PY'\nx = 1\ny = '" + long + "'\nPY"
+	args, _ := json.Marshal(map[string]string{"command": cmd})
+	body, _, ok := renderRunBashApprovalWidth(string(args), "", 50)
+	if !ok {
+		t.Fatal("expected ok=true")
+	}
+	rows := strings.Split(ansi.Strip(body), "\n")
+	col := func(row, sub string) int { return strings.Index(row, sub) }
+	first := col(rows[0], "python3")
+	if first <= 0 {
+		t.Fatalf("first row should carry the prompt and code: %q", rows[0])
+	}
+	if got := col(rows[1], "x = 1"); got != first {
+		t.Errorf("code column differs between rows: first=%d second=%d\n%s", first, got, strings.Join(rows, "\n"))
+	}
+	cont := 0
+	for _, row := range rows {
+		if strings.Contains(row, "↳") {
+			cont++
+			if idx := col(row, "↳"); idx != first-2 {
+				t.Errorf("continuation marker should sit in the marker slot (col %d), got %d: %q", first-2, idx, row)
+			}
+			if strings.TrimSpace(strings.SplitN(row, "↳", 2)[0]) != "" {
+				t.Errorf("continuation rows must not repeat a line number: %q", row)
+			}
+		}
+		if ansi.StringWidth(row) > 50 {
+			t.Errorf("row exceeds the wrap width: %q", row)
+		}
+	}
+	if cont == 0 {
+		t.Errorf("long line should wrap with continuation markers:\n%s", strings.Join(rows, "\n"))
 	}
 }

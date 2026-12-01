@@ -10,6 +10,7 @@ worktree-dispatcher-ga
 - Keep `dispatch` and `integrate` behind their experimental opt-in while integration serialization, dirty-state protection, and branch provenance validation harden the feature.
 ### Changed
 
+- Redesigned tool approvals with a risk-colored border, commands shown in shell order, grouped sensitive-path warnings that retain every store name, and scroll position in the bottom border. Allow and deny rules are labeled separately when they differ. Arrow keys highlight visible choices, and Enter confirms only when there is no draft; otherwise it queues the draft and clears the selection. Compact prompts disable hidden choices and clear any selection that no longer fits.
 - TUI mouse input is now wheel-only: transcript, memory browse, and long ordinary approval previews remain scrollable while all controls stay keyboard-driven.
 
 ### Added

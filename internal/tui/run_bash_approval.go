@@ -54,43 +54,44 @@ func renderRunBashApprovalWidth(argsJSON, cwd string, width int) (body string, s
 		return renderRunBashScript(a.Command, segs, cwd, width), len(segs), true
 	}
 	var b strings.Builder
-	if len(segs) == 1 {
-		s := segs[0]
-		line := shortenCwdInText(s.Text, cwd)
-		if s.Risk != agent.RiskNone {
-			line = renderRiskInline(s) + line
-			if s.Reason != "" {
-				line += "    " + styleApprovalReason(s.Risk).Render("⚠ "+s.Reason)
-			}
+	// Single commands read as `$ cmd`. Compound commands keep the shell reading
+	// order, one segment per row, with the joining operator (| ; && ||) dim in a
+	// fixed-width gutter instead of numbered `(;)` rows. Risk colours the command
+	// text itself; the reason sits on its own line under the segment.
+	for i, s := range segs {
+		if i > 0 {
+			b.WriteString("\n")
 		}
-		b.WriteString(hangWrap(styleApprovalCommand.Render("$ "), line, width))
-	} else {
-		for i, s := range segs {
-			if i > 0 {
-				b.WriteString("\n")
+		text := shortenCwdInText(s.Text, cwd)
+		if s.Risk != agent.RiskNone {
+			text = styleApprovalReason(s.Risk).Render(text)
+		}
+		var prefix string
+		switch {
+		case len(segs) == 1:
+			prefix = styleApprovalCommand.Render("$ ")
+		case i == 0:
+			prefix = styleApprovalCommand.Render(" $") + " "
+		default:
+			prefix = styleApprovalChoiceDim.Render(fmt.Sprintf("%2s", s.Separator)) + " "
+		}
+		b.WriteString(hangWrap(prefix, text, width))
+		if s.Reason != "" && s.Risk != agent.RiskNone {
+			pad := strings.Repeat(" ", min(ansi.StringWidth(prefix), max(width-1, 0)))
+			reason := "⚠ " + s.Reason
+			for _, line := range strings.Split(wrapApprovalWarning(reason, max(width-ansi.StringWidth(pad), 1)), "\n") {
+				b.WriteString("\n" + pad + styleApprovalReason(s.Risk).Render(line))
 			}
-			idx := fmt.Sprintf("  %d. ", i+1)
-			if i == 0 {
-				// Keep the shell prompt visible for compound commands too; the
-				// numbered rows are still command segments, not plain output.
-				idx = styleApprovalCommand.Render("$ ") + idx
-			}
-			sep := ""
-			if s.Separator != "" {
-				sep = styleApprovalChoiceDim.Render("(" + s.Separator + ") ")
-			}
-			text := shortenCwdInText(s.Text, cwd)
-			reason := ""
-			if s.Reason != "" {
-				reason = "    " + styleApprovalReason(s.Risk).Render("⚠ "+s.Reason)
-			}
-			b.WriteString(hangWrap(idx+sep, renderRiskInline(s)+text+reason, width))
 		}
 	}
 	// Group related sensitive-path hits so the preview explains the
 	// risk without turning every matched credential store into a
 	// separate approval-looking row.
-	for _, w := range groupedSensitiveWarnings(agent.BashSensitivePathHits(a.Command, cwd)) {
+	warnings := groupedSensitiveWarnings(agent.BashSensitivePathHits(a.Command, cwd))
+	if len(warnings) > 0 {
+		b.WriteString("\n")
+	}
+	for _, w := range warnings {
 		for _, line := range strings.Split(wrapApprovalWarning(w, width-2), "\n") {
 			b.WriteString("\n" + styleApprovalReason(agent.RiskCaution).Render("⚠ "+line))
 		}
@@ -157,7 +158,8 @@ func wrapApprovalWarning(s string, max int) string {
 	return strings.Join(lines, "\n")
 }
 
-// recursive command reaches several credential stores at once.
+// groupedSensitiveWarnings combines duplicate hits and groups all sensitive
+// reads into one warning that can wrap across preview rows.
 func groupedSensitiveWarnings(hits []string) []string {
 	var reads []string
 	var other []string
@@ -178,21 +180,11 @@ func groupedSensitiveWarnings(hits []string) []string {
 	}
 	out := make([]string, 0, 2)
 	if len(reads) > 0 {
+		// Keep every name in the wrapped, scrollable preview. A count alone
+		// would hide which credential stores the command may reach.
 		out = append(out, "reads "+strings.Join(reads, ", "))
 	}
 	return append(out, other...)
-}
-
-// risk level. Empty for RiskNone so safe segments don't get noisy.
-func renderRiskInline(s agent.CommandSegment) string {
-	switch s.Risk {
-	case agent.RiskDestructive:
-		return styleApprovalReason(agent.RiskDestructive).Render("!! ")
-	case agent.RiskCaution:
-		return styleApprovalReason(agent.RiskCaution).Render("!  ")
-	default:
-		return ""
-	}
 }
 
 func styleApprovalReason(risk agent.Risk) lipgloss.Style {
@@ -215,7 +207,10 @@ func styleApprovalReason(risk agent.Risk) lipgloss.Style {
 func renderRunBashScript(command string, segs []agent.CommandSegment, cwd string, width int) string {
 	lines := strings.Split(strings.TrimRight(command, "\n"), "\n")
 	gutterW := len(fmt.Sprint(len(lines)))
-	// Gutter = number + space + 2-col risk marker.
+	// Every row shares one lead column ("$ " on the first row, blank after) so
+	// the code lines up, then a dim line number and a 2-col risk marker slot.
+	const leadW = 2
+	codeIndent := leadW + gutterW + 3
 	scriptWrapWidth := max(width-(gutterW+3), 1)
 	flagged := scriptLineFlags(command, lines, segs)
 
@@ -232,18 +227,23 @@ func renderRunBashScript(command string, segs []agent.CommandSegment, cwd string
 				marker = styleApprovalReason(f.Risk).Render("!!")
 			}
 		}
-		num := styleApprovalChoiceDim.Render(fmt.Sprintf("%*d ", gutterW, i+1))
-		prefix := num + marker
+		lead := "  "
 		if i == 0 {
 			// Mark the first row as shell input so a numbered script cannot be
 			// mistaken for ordinary approval text.
-			prefix = styleApprovalCommand.Render("$ ") + prefix
+			lead = styleApprovalCommand.Render("$ ")
 		}
+		prefix := lead + styleApprovalChoiceDim.Render(fmt.Sprintf("%*d ", gutterW, i+1)) + marker
 		if width > 0 && ansi.StringWidth(prefix) > width {
 			prefix = ansi.Truncate(prefix, width, "")
 		}
 		prefixW := ansi.StringWidth(prefix)
-		cont := strings.Repeat(" ", min(gutterW+3, max(width, 0)))
+		// A long source line wraps under its own number; continuations carry a
+		// dim "↳" in the marker slot so each number still marks one real line.
+		cont := strings.Repeat(" ", min(leadW+gutterW+1, max(width, 0))) + styleApprovalChoiceDim.Render("↳ ")
+		if width > 0 && codeIndent > width {
+			cont = strings.Repeat(" ", min(codeIndent, width))
+		}
 		for j, part := range strings.Split(ansi.Hardwrap(line, max(width-prefixW, 1), true), "\n") {
 			if j == 0 {
 				b.WriteString(prefix + part)
