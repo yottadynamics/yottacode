@@ -1,7 +1,7 @@
 // Package providerops centralizes the provider/model mutation
 // operations the TUI picker and the cobra `yottacode provider` /
-// `yottacode model` subcommands both perform. Pure functions over
-// config.Config — they don't write to disk, they don't render UI.
+// `yottacode model` subcommands both perform. Operations update
+// config.Config without writing to disk or rendering UI.
 // Callers (TUI picker, CLI) handle persistence + presentation
 // separately so the mutations stay testable in isolation.
 package providerops
@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/yottadynamics/yottacode/internal/catalog"
 	"github.com/yottadynamics/yottacode/internal/config"
 )
 
@@ -222,7 +223,11 @@ func SetActiveModel(cfg config.Config, modelName string) (config.Config, error) 
 	// their authoritative allow-lists in auth caches refreshed outside
 	// config.toml. A stale provider.models snapshot must not prevent the picker
 	// from selecting a model that the account probe already verified.
-	if len(p.Models) > 0 && !accountDiscoveredKind(p.Kind) {
+	if catalog.IsAccountDiscoveredKind(p.Kind) {
+		if err := catalog.ValidateAccountModel(p.Kind, modelName); err != nil {
+			return cfg, err
+		}
+	} else if len(p.Models) > 0 {
 		found := false
 		for _, m := range p.Models {
 			if m.Name == modelName {
@@ -237,12 +242,6 @@ func SetActiveModel(cfg config.Config, modelName string) (config.Config, error) 
 	cfg.Active.Model = modelName
 	cfg.Active.DefaultModel = modelName
 	return cfg, nil
-}
-
-// accountDiscoveredKind reports provider kinds whose selectable model set is
-// maintained in an account-specific auth cache rather than config.toml.
-func accountDiscoveredKind(kind string) bool {
-	return kind == "openai-auth" || kind == "copilot"
 }
 
 // Note: discovered context windows are persisted to the file-backed window

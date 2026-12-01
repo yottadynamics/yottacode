@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 
+	copilotauth "github.com/yottadynamics/yottacode/internal/auth/copilot"
+	openaiauth "github.com/yottadynamics/yottacode/internal/auth/openai"
 	"github.com/yottadynamics/yottacode/internal/config"
 )
 
@@ -312,7 +314,37 @@ func TestSetActiveModel_AccountDiscoveredProviderSkipsStaleConfigCatalog(t *test
 					Models:       []config.Model{{Name: "old-model"}},
 				}},
 			}
-			updated, err := SetActiveModel(cfg, "newly-discovered-model")
+			t.Setenv("HOME", t.TempDir())
+			assertRejected := func(model string) {
+				t.Helper()
+				updated, err := SetActiveModel(cfg, model)
+				if err == nil || !strings.Contains(err.Error(), "account catalog") || updated.Active != cfg.Active {
+					t.Fatalf("SetActiveModel(%q) changed selection or returned wrong error: %+v, %v", model, updated.Active, err)
+				}
+			}
+			assertRejected("old-model") // No account cache yet.
+			const discovered = "newly-discovered-model"
+			if kind == "openai-auth" {
+				path, err := openaiauth.DefaultModelsPath()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := openaiauth.SaveModels(path, openaiauth.ModelsFile{Models: []string{discovered}}); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				path, err := copilotauth.DefaultModelsPath()
+				if err != nil {
+					t.Fatal(err)
+				}
+				models := []copilotauth.CachedModel{{ID: discovered}, {ID: "disabled-model", Disabled: true}}
+				if err := copilotauth.SaveModels(path, copilotauth.ModelsFile{Models: models}); err != nil {
+					t.Fatal(err)
+				}
+				assertRejected("disabled-model")
+			}
+			assertRejected("old-model") // Present in TOML, absent from the refreshed cache.
+			updated, err := SetActiveModel(cfg, discovered)
 			if err != nil {
 				t.Fatalf("account-discovered provider should trust refreshed auth catalog: %v", err)
 			}

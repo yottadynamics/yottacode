@@ -12,6 +12,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 
 	"github.com/yottadynamics/yottacode/internal/adapter"
+	openaiauth "github.com/yottadynamics/yottacode/internal/auth/openai"
 	"github.com/yottadynamics/yottacode/internal/catalog"
 	"github.com/yottadynamics/yottacode/internal/config"
 )
@@ -354,13 +355,25 @@ default_model = "gpt-5.5"
 	prov := *cfg.FindProvider("openai-auth")
 	m.modelName = "gpt-5.6-terra"
 	m.activeProfile = "openai-auth"
-	m.pickerList = stubPickerList([]catalog.Model{
-		{ID: "gpt-6.0-terra", Provider: "openai-auth"},
-		{ID: "gpt-5.6-terra", Provider: "openai-auth"},
-	}, nil)
+	path, err := openaiauth.DefaultModelsPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := openaiauth.SaveModels(path, openaiauth.ModelsFile{Models: []string{"gpt-6.0-terra", "gpt-5.6-terra"}}); err != nil {
+		t.Fatal(err)
+	}
+
+	m.provider = "openai-auth"
+	m, _ = modelShortcutSwitch(m, "gpt-5.5")
+	if m.modelName != "gpt-5.6-terra" {
+		t.Fatalf("shortcut switched to a TOML-only model: %q", m.modelName)
+	}
 
 	cmd := m.openModelPicker(prov)
 	m, _ = applyMsg(m, cmd())
+	if len(m.modelPicker.entries) != 2 {
+		t.Fatalf("picker should show only cached models: %+v", m.modelPicker.entries)
+	}
 	if got := m.modelPicker.entries[m.modelPicker.cursor].ID; got != "gpt-5.6-terra" {
 		t.Fatalf("cursor = %q, want current model", got)
 	}

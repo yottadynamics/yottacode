@@ -97,7 +97,7 @@ This updates only:
 internal/catalog/models-dev.gen.json
 ```
 
-Use this when public provider metadata or context-window data changed but the four curated vendor catalogs do not need to be queried.
+Use this when public provider metadata or context-window data changed but the four curated vendor catalogs do not need to be queried. If the feed omits Vertex `gemini-2.5-pro` or NVIDIA `deepseek-ai/deepseek-v4-pro` while still listing the provider, the refresh carries forward their previous embedded metadata for offline discovery and window sizing. Fresh upstream records take precedence. Retained metadata does not confirm live access.
 
 ### Output override
 
@@ -137,7 +137,7 @@ The discovered list is stored at:
 ~/.yottacode/auth/openai-auth-models.json
 ```
 
-This account cache is the authoritative selectable-model list. An older `[[providers.models]]` block in `config.toml` may still contain models from an earlier login, but `/model` selections from the refreshed account cache are accepted and become the active default without requiring manual TOML edits.
+The account cache is the authoritative selectable-model list for ChatGPT OAuth and Copilot. The picker does not list stale TOML-only entries, and `yottacode model use` rejects models absent from the cache or marked unavailable. If the list is empty, refresh it using the account commands in this guide. A model discovered after the TOML was written can be selected without editing the file.
 
 Re-running `openai-auth login` is currently the model-refresh operation. There is no separate `openai-auth models refresh` command.
 

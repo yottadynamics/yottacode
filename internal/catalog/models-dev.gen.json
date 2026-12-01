@@ -36485,6 +36485,18 @@
             "cache_write": 0
           }
         },
+        "gemini-2.5-pro": {
+          "cost": {
+            "cache_read": 0.125,
+            "cache_write": 0,
+            "input": 1.25,
+            "output": 10
+          },
+          "limit": {
+            "context": 1048576,
+            "output": 65536
+          }
+        },
         "gemini-2.5-pro-tts": {
           "limit": {
             "context": 32768,
@@ -77475,6 +77487,18 @@
             "output": 0,
             "cache_read": 0,
             "cache_write": 0
+          }
+        },
+        "deepseek-ai/deepseek-v4-pro": {
+          "cost": {
+            "cache_read": 0.003625,
+            "cache_write": 0,
+            "input": 0.435,
+            "output": 0.87
+          },
+          "limit": {
+            "context": 1048576,
+            "output": 393216
           }
         },
         "google/gemma-3-12b-it": {
