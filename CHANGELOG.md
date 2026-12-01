@@ -10,9 +10,9 @@ worktree-dispatcher-ga
 - Keep `dispatch` and `integrate` behind their experimental opt-in while integration serialization, dirty-state protection, and branch provenance validation harden the feature.
 ### Fixed
 
-- **Context window for ChatGPT-account gpt-6 models.** `openai-auth` gpt-6.x models resolved to the 128K default (a fresh session showed ~67% full); they now use a measured 900K floor, and the live drift correction refines it.
-- **Fresh-session prompt no longer injects every memory body.** Session open, resume, `/skills` toggles and `/memory` reloads composed the system prompt with all saved memory bodies (~60K tokens on a 185-memory store) even though each turn re-selects the top-K by query. Those paths now keep USER.md, YOTTACODE.md and the MEMORY.md indexes and leave bodies to per-turn retrieval (~19K tokens). With `retrieval.enabled = false` bodies are still always injected.
-- **`/context` no longer double-counts memory files.** They were included in both the System prompt and Memory files buckets, overstating usage by the memory size.
+- **Context windows for measured ChatGPT-account gpt-6 models.** Ship a 900K floor for `gpt-6.2-astra` and a 600K floor for `gpt-6.2-sol`, `gpt-6.1-terra`, and `gpt-6-luna`. Other models do not inherit a family floor.
+- **Cold-start prompts no longer inject every memory body.** Session open, resume, and `/memory` reload keep USER.md, YOTTACODE.md, and the MEMORY.md indexes and leave body selection to per-turn retrieval. With `retrieval.enabled = false`, bodies are still injected. Applying `/skills` mid-turn no longer replaces the active prompt or drops selected memories, recall, or the resume summary; the next turn composes its prompt with the new skill set.
+- **`/context` attributes only memory actually in the composed prompt.** Memory is counted once, including selected bodies, and the compaction floor still includes the full system prompt.
 
 ### Changed
 

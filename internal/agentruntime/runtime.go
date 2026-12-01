@@ -142,12 +142,8 @@ type Runtime struct {
 	EmbedClient     *memory.EmbedClient
 
 	// BaseSystemPrompt is the pre-memory composed prompt (profile framing
-	// + skills section, before memory injection). Callers that know the
-	// live user prompt at construction time (oneshot) can re-score memory
-	// against it and overwrite the session's system message via
-	// RecomposeSystemPrompt; callers that don't (TUI, ACP — the prompt
-	// arrives later, via session/prompt) just keep what Build already
-	// injected with the prompt-unaware memory.SystemPrompt.
+	// + skills section). Oneshot and ACP use it for query-aware memory
+	// selection; the TUI composes its own head from RawSystemPrompt.
 	BaseSystemPrompt string
 
 	// RawSystemPrompt is the base system prompt *before*
@@ -379,16 +375,7 @@ func (b *Builder) Build(ctx context.Context, spec SessionSpec) (*Runtime, error)
 	rt.BaseSystemPrompt = composedBase
 	// Bodies are re-selected per turn (see Loaded.ForColdStart); rt.Mem
 	// keeps the full set for that selection.
-	coldMem := mem.ForColdStart(fileCfg.Retrieval)
-	if fresh {
-		sess.Messages = append(sess.Messages, adapter.Message{
-			Role:           adapter.RoleSystem,
-			Content:        memory.SystemPrompt(composedBase, coldMem),
-			CacheHeadBytes: len(composedBase),
-		})
-	} else {
-		RecomposeSystemPrompt(sess, memory.SystemPrompt(composedBase, coldMem), len(composedBase))
-	}
+	RecomposeSystemPrompt(sess, memory.ComposeSystemPrompt(composedBase, mem.ForColdStart(fileCfg.Retrieval)))
 
 	perms, err := permissions.Load(cwd)
 	if err != nil {
@@ -866,25 +853,17 @@ func openSession(opts cli.ChatOptions, cwd string) (*session.Session, bool, erro
 	return s, true, nil
 }
 
-// RecomposeSystemPrompt rewrites the session's system message. headBytes
-// marks the stable cache prefix (the static base prompt ahead of the
-// memory tail) — see adapter.Message.CacheHeadBytes. Exported because
-// callers with a live prompt at construction time (oneshot) re-score
-// memory against it after Build returns and need to overwrite what Build
-// injected with the prompt-unaware memory.SystemPrompt.
-func RecomposeSystemPrompt(sess *session.Session, content string, headBytes int) {
+// RecomposeSystemPrompt replaces the composed system message, or prepends
+// it if one is absent. The content, cache boundary and memory attribution
+// must travel together.
+func RecomposeSystemPrompt(sess *session.Session, prompt adapter.Message) {
 	for i := range sess.Messages {
 		if sess.Messages[i].Role == adapter.RoleSystem {
-			sess.Messages[i].Content = content
-			sess.Messages[i].CacheHeadBytes = headBytes
+			sess.Messages[i] = prompt
 			return
 		}
 	}
-	sess.Messages = append([]adapter.Message{{
-		Role:           adapter.RoleSystem,
-		Content:        content,
-		CacheHeadBytes: headBytes,
-	}}, sess.Messages...)
+	sess.Messages = append([]adapter.Message{prompt}, sess.Messages...)
 }
 
 func registerMemoryTools(reg *agent.Registry, cwdRef *agent.CwdRef, embedClient *memory.EmbedClient, strategy string, semanticWeight float64, source memory.Source) {

@@ -763,7 +763,8 @@ func injectSummaryIntoSystemPrompt(messages []adapter.Message, summary string) [
 		if !strings.Contains(base, "## Prior session context (summarized)") {
 			base += "\n\n## Prior session context (summarized)\n" + strings.TrimSpace(summary)
 		}
-		out = append(out, adapter.Message{Role: adapter.RoleSystem, Content: base})
+		m.Content = base
+		out = append(out, m)
 	}
 	if len(out) == 0 {
 		// No system message in the loaded session: inject a synthetic

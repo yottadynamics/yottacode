@@ -578,18 +578,19 @@ func reloadMemoryNow(m Model, notice string) (Model, tea.Cmd) {
 		m.appendLine(styleError.Render("[memory] reload failed: " + err.Error()))
 		return m, nil
 	}
-	composed := composeSystemPrompt(m.baseSystemPrompt, m.providerProfile)
-	newSys := memory.SystemPrompt(composed, mem.ForColdStart(m.fileCfg.Retrieval))
+	prompt := memory.ComposeSystemPrompt(m.systemPromptHead(), mem.ForColdStart(m.fileCfg.Retrieval))
 	// Hold histMu across the system-message rewrite: reloadMemoryNow can run
 	// (via /model, /memory) while a just-cancelled turn's agent goroutine is
 	// still appending to sess.Messages under the same lock. An append that
 	// reallocates copies every element, racing this Content/CacheHeadBytes
-	// write. Mirrors recomposeSystemPromptWithSkills (skills_picker.go).
+	// write.
 	m.histMu.Lock()
 	for i := range m.sess.Messages {
 		if m.sess.Messages[i].Role == adapter.RoleSystem {
-			m.sess.Messages[i].Content = newSys
-			m.sess.Messages[i].CacheHeadBytes = len(composed)
+			if summary := extractSummarySection(m.sess.Messages[i].Content); summary != "" {
+				prompt.Content += summaryHeading + summary
+			}
+			m.sess.Messages[i] = prompt
 			break
 		}
 	}

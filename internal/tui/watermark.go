@@ -3,6 +3,7 @@ package tui
 import (
 	"fmt"
 	"math"
+	"slices"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
@@ -80,6 +81,9 @@ func (m *Model) refreshTurnCompactionConfig() {
 		return
 	}
 	window := m.contextWindow()
+	// /context can inspect the turn config while it is being prepared.
+	m.histMu.Lock()
+	defer m.histMu.Unlock()
 	if window <= 0 {
 		m.cfg.Compaction.Window = 0
 		return
@@ -92,8 +96,7 @@ func (m *Model) refreshTurnCompactionConfig() {
 		m.cfg.Compaction.TargetRatio = contextCompactionTargetRatio(m.fileCfg.Context.CompactionTargetRatio)
 		return
 	}
-	msgs := m.lockedMessages()
-	systemTokens, _ := contextwindow.SplitMessages(msgs)
+	systemTokens, _ := contextwindow.SplitMessages(m.sess.Messages)
 	schemaTokens := registrySchemaTokens(m.cfg.Registry)
 	fixedOverhead := systemTokens + schemaTokens
 	// If the configured retain ratio doesn't leave room once fixed
@@ -143,17 +146,14 @@ func (m Model) estimatedContextTokens(msgs []adapter.Message) int {
 	return contextwindow.EstimateTokens(msgs) + registrySchemaTokens(m.cfg.Registry)
 }
 
-// lockedMessages reads sess.Messages under histMu so a concurrent agent
-// append (which reassigns the slice header on the Turn goroutine) can't be
-// observed mid-write. The returned header is safe to range afterward: an
-// append either writes only beyond the snapshot's length or reallocates to
-// a fresh array, and the agent never rewrites existing elements' contents.
-// Use it for any read of sess.Messages on the Update goroutine that can run
-// while a turn is active.
+// lockedMessages copies the message structs under histMu. The agent can
+// append while a turn is active and the prompt composer rewrites system
+// messages in place. Nested slices used for token accounting are immutable
+// (the agent only updates tool-call status and latency, not names or args).
 func (m Model) lockedMessages() []adapter.Message {
 	m.histMu.Lock()
 	defer m.histMu.Unlock()
-	return m.sess.Messages
+	return slices.Clone(m.sess.Messages)
 }
 
 // resumeWatermarkCheckMsg fires once from Init when the program starts

@@ -24,6 +24,7 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/yottadynamics/yottacode/internal/adapter"
 	"github.com/yottadynamics/yottacode/internal/config"
 )
 
@@ -379,9 +380,9 @@ func entryCosine(queryVec []float32, vecPath, currentModel string) float64 {
 }
 
 // ForColdStart returns l prepared for a system message composed BEFORE
-// any user query exists (session open, resume, /skills toggle, /memory
-// reload). With retrieval enabled, per-entry bodies are selected against
-// the turn's query and the prompt is rebuilt at turn start (TUI, ACP,
+// any user query exists (session open, resume, /memory reload). With
+// retrieval enabled, per-entry bodies are selected against the turn's
+// query and the prompt is rebuilt at turn start (TUI, ACP,
 // oneshot), so injecting every body here only inflates the pre-turn
 // window figures — 60K tokens on a store of ~185 memories, versus ~19K
 // once a turn selects its top-K. USER.md, YOTTACODE.md and both MEMORY.md
@@ -411,20 +412,14 @@ func SystemPromptFor(base string, l Loaded, query string, cfg config.RetrievalCo
 // an interactive path should pass a cancelable context (the TUI uses
 // the turn context) so retrieval never outlives the work it serves.
 func SystemPromptForSemantic(ctx context.Context, base string, l Loaded, query string, cfg config.RetrievalConfig, embedClient *EmbedClient) string {
-	user, project := selectAcrossScopes(ctx, l.UserMemories, l.ProjectMemories, query, cfg, embedClient)
-	filtered := Loaded{
-		UserPath:           l.UserPath,
-		UserText:           l.UserText,
-		ProjectPath:        l.ProjectPath,
-		ProjectText:        l.ProjectText,
-		UserMemoryDir:      l.UserMemoryDir,
-		UserMemoryIndex:    l.UserMemoryIndex,
-		UserMemories:       user,
-		ProjectMemoryDir:   l.ProjectMemoryDir,
-		ProjectMemoryIndex: l.ProjectMemoryIndex,
-		ProjectMemories:    project,
-	}
-	return SystemPrompt(base, filtered)
+	return ComposeSystemPromptForSemantic(ctx, base, l, query, cfg, embedClient).Content
+}
+
+// ComposeSystemPromptForSemantic selects the memory bodies for this query
+// and records only the file contributions actually included in the message.
+func ComposeSystemPromptForSemantic(ctx context.Context, base string, l Loaded, query string, cfg config.RetrievalConfig, embedClient *EmbedClient) adapter.Message {
+	l.UserMemories, l.ProjectMemories = selectAcrossScopes(ctx, l.UserMemories, l.ProjectMemories, query, cfg, embedClient)
+	return ComposeSystemPrompt(base, l)
 }
 
 // ShadowUserByProject drops user-scope memories whose name also exists in

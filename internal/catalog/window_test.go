@@ -89,18 +89,30 @@ func TestResolveWindowForProvider_SeparatesNamesakeModels(t *testing.T) {
 		t.Errorf("openai-auth/gpt-5.4-mini = %d, want 264000", got)
 	}
 
-	// gpt-6.x via the same backend must not fall to the 128k default
-	// (2026-12-01: fresh sessions showed 95K/128K for gpt-6.2-astra).
-	for _, id := range []string{"gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"} {
-		if got := ResolveWindowForProvider("openai-auth", id, 0, 128_000); got != 900_000 {
-			t.Errorf("openai-auth/%s = %d, want measured 900000", id, got)
-		}
-	}
-
 	// The same id behind its own provider keeps its own catalog number.
 	if m, ok := FindByProviderID("openai", "gpt-5.5"); ok && m.ContextWindow > 0 {
 		if got := ResolveWindowForProvider("openai", "gpt-5.5", 0, 999); got != m.ContextWindow {
 			t.Errorf("openai/gpt-5.5 = %d, want catalog %d", got, m.ContextWindow)
+		}
+	}
+}
+
+func TestResolveWindowForProvider_UsesOnlyMeasuredGPT6Floors(t *testing.T) {
+	useTempOverlay(t)
+	for _, tc := range []struct {
+		provider, model string
+		want            int
+	}{
+		{"openai-auth", "gpt-6.2-astra", 900_000},
+		{"openai-auth", "gpt-6.2-sol", 600_000},
+		{"openai-auth", "gpt-6.1-terra", 600_000},
+		{"openai-auth", "gpt-6-luna", 600_000},
+		{"openai-auth", "gpt-6.2-astra-mini", 128_000},
+		{"openai-auth", "gpt-6-unmeasured", 128_000},
+		{"openai", "gpt-6.2-astra", 128_000},
+	} {
+		if got := ResolveWindowForProvider(tc.provider, tc.model, 0, 128_000); got != tc.want {
+			t.Errorf("%s/%s = %d, want %d", tc.provider, tc.model, got, tc.want)
 		}
 	}
 }

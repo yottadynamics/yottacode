@@ -13,7 +13,6 @@ import (
 
 	"github.com/yottadynamics/yottacode/internal/adapter"
 	"github.com/yottadynamics/yottacode/internal/config"
-	"github.com/yottadynamics/yottacode/internal/memory"
 	"github.com/yottadynamics/yottacode/internal/skills"
 )
 
@@ -717,9 +716,7 @@ func commitSkillsPicker(m Model, p *skillsPickerState) (Model, tea.Cmd) {
 	}
 	m.skillTool.SetEnabled(on)
 	// Recompose the session's system prompt so the next turn sees the
-	// updated "Available skills" section. Reuses the same composition
-	// path memory reload uses, sharing one builder ensures the two
-	// can't drift.
+	// updated "Available skills" section without reloading memory.
 	m, _ = recomposeSystemPromptWithSkills(m, m.skillTool.Active())
 	m.skillsPickerOpen = false
 	m.skillsPicker = nil
@@ -974,33 +971,47 @@ func truncateRunes(s string, n int) string {
 	return s[:last] + "…"
 }
 
-// recomposeSystemPromptWithSkills rebuilds the session's system
-// message so it reflects the currently-active skills. Mirrors the
-// reloadMemoryNow path (cmd_memory.go): reload memory, compose the
-// base prompt + provider note + active skills section + memory, and
-// patch the session's first system message in place. Errors fall
-// soft — we surface them to the user but never block the picker
-// commit, since the SkillTool's enablement set has already been
-// applied and will be respected on the next turn regardless.
+// systemPromptHead composes the static prefix used on turn start and reload.
+func (m Model) systemPromptHead() string {
+	base := composeSystemPrompt(m.baseSystemPrompt, m.providerProfile)
+	if m.skillTool != nil {
+		base = appendSkillsSection(base, m.skillTool.Active())
+	}
+	return base
+}
+
+// recomposeSystemPromptWithSkills updates only the static head. The memory
+// and recall already injected into the tail must not be replaced with a
+// cold-start selection. During a turn, leave the message alone: the live
+// Skill tool already uses the new enabled set, and the next turn rebuilds
+// the head from that set (even if none are enabled).
 func recomposeSystemPromptWithSkills(m Model, active []skills.Skill) (Model, tea.Cmd) {
-	mem, err := memory.Load(m.cwd)
-	if err != nil {
-		m.appendLine(styleError.Render("[skills] memory reload failed: " + err.Error()))
+	if m.turnActive {
 		return m, nil
 	}
-	base := appendSkillsSection(composeSystemPrompt(m.baseSystemPrompt, m.providerProfile), active)
-	newSys := memory.SystemPrompt(base, mem.ForColdStart(m.fileCfg.Retrieval))
-	// /skills is PreservesTurn, so this can run while a turn's agent
-	// goroutine is appending to sess.Messages. Hold histMu across the
-	// element write — an in-flight append that reallocates copies every
-	// element, which would race this Content assignment.
+	head := appendSkillsSection(composeSystemPrompt(m.baseSystemPrompt, m.providerProfile), active)
 	m.histMu.Lock()
+	defer m.histMu.Unlock()
 	for i := range m.sess.Messages {
-		if m.sess.Messages[i].Role == adapter.RoleSystem {
-			m.sess.Messages[i].Content = newSys
-			break
+		msg := &m.sess.Messages[i]
+		if msg.Role != adapter.RoleSystem {
+			continue
 		}
+		oldHead := msg.CacheHeadBytes
+		if oldHead <= 0 || oldHead > len(msg.Content) {
+			break // unknown composition; defer to the next full rebuild
+		}
+		msg.Content = head + msg.Content[oldHead:]
+		msg.CacheHeadBytes = len(head)
+		if delta := len(head) - oldHead; delta != 0 {
+			files := append([]adapter.SystemMemoryFile(nil), msg.SystemMemoryFiles...)
+			for j := range files {
+				files[j].Start += delta
+				files[j].End += delta
+			}
+			msg.SystemMemoryFiles = files
+		}
+		break
 	}
-	m.histMu.Unlock()
 	return m, nil
 }

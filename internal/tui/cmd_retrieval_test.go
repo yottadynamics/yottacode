@@ -4,14 +4,17 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
 
 	"github.com/yottadynamics/yottacode/internal/adapter"
+	"github.com/yottadynamics/yottacode/internal/agent"
 	"github.com/yottadynamics/yottacode/internal/config"
 	"github.com/yottadynamics/yottacode/internal/recall"
 	"github.com/yottadynamics/yottacode/internal/session"
+	"github.com/yottadynamics/yottacode/internal/skills"
 )
 
 func writeUnderDir(t *testing.T, path, body string) {
@@ -253,5 +256,52 @@ func TestExtractSummarySection(t *testing.T) {
 				t.Errorf("got %q, want %q", got, c.want)
 			}
 		})
+	}
+}
+
+func TestCommitSkillsPicker_PreservesActiveTurnPrompt(t *testing.T) {
+	m := newTestModel(t)
+	t.Setenv("YOTTACODE_HOME", "")
+	m.baseSystemPrompt = "BASE"
+	m.fileCfg.Retrieval = config.RetrievalConfig{Enabled: true, TopK: 1, MinScore: 0.05}
+	writeUnderDir(t, filepath.Join(os.Getenv("HOME"), ".yottacode", "memory", "user", "ripgrep.md"),
+		"---\nname: ripgrep\ntype: reference\ndescription: search tools\n---\nUse ripgrep for code search.\n")
+	skill := skills.Skill{Name: "sample", Description: "Test metadata"}
+	m.skillTool = &agent.SkillTool{All: []skills.Skill{skill}}
+	m.skillTool.SetEnabled(map[string]bool{})
+	m.sess.Messages = []adapter.Message{{Role: adapter.RoleSystem, Content: "BASE" + summaryHeading + "retained summary"}}
+	m.rebuildSystemPromptForTurn(context.Background(), "ripgrep")
+	m.sess.Messages[0].Content += priorConvosHeading + "retained recall"
+	before := m.sess.Messages[0]
+	if !strings.Contains(before.Content, "Use ripgrep") || len(before.SystemMemoryFiles) == 0 {
+		t.Fatalf("fixture did not inject selected memory: %+v", before)
+	}
+	m.turnActive = true
+	m, _ = commitSkillsPicker(m, &skillsPickerState{rows: []skills.Skill{skill}, enabled: map[string]bool{skill.Name: true}})
+	if got := m.sess.Messages[0]; !reflect.DeepEqual(got, before) {
+		t.Fatalf("committing /skills rewrote the active prompt:\nbefore: %+v\nafter: %+v", before, got)
+	}
+	if len(m.skillTool.Active()) != 1 {
+		t.Fatal("new enablement did not reach the Skill tool")
+	}
+	m.turnActive = false
+	m.rebuildSystemPromptForTurn(context.Background(), "ripgrep")
+	next := m.sess.Messages[0]
+	if head := next.Content[:next.CacheHeadBytes]; !strings.Contains(head, "# Available skills") || strings.Contains(head, "Use ripgrep") {
+		t.Errorf("incorrect next-turn cache head: %q", head)
+	}
+	if !strings.Contains(next.Content, "retained summary") || !strings.Contains(next.Content, "Use ripgrep") {
+		t.Fatal("next turn lost summary or selected memory")
+	}
+	m, _ = commitSkillsPicker(m, &skillsPickerState{rows: []skills.Skill{skill}})
+	idle := m.sess.Messages[0]
+	if strings.Contains(idle.Content, "# Available skills") || idle.Content[idle.CacheHeadBytes:] != next.Content[next.CacheHeadBytes:] {
+		t.Fatal("idle skill toggle should change only the head")
+	}
+	for i, f := range idle.SystemMemoryFiles {
+		old := next.SystemMemoryFiles[i]
+		if idle.Content[f.Start:f.End] != next.Content[old.Start:old.End] {
+			t.Errorf("idle toggle changed file attribution for %s", f.Path)
+		}
 	}
 }

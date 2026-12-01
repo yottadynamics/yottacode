@@ -1485,10 +1485,10 @@ func cmdClear(m Model, _ []string) (Model, tea.Cmd) {
 			m.appendLine(styleError.Render(fmt.Sprintf("⚠ saving old session: %v", err)))
 		}
 	}
-	var sysContent string
-	for _, msg := range m.sess.Messages {
+	var system adapter.Message
+	for _, msg := range m.lockedMessages() {
 		if msg.Role == adapter.RoleSystem {
-			sysContent = msg.Content
+			system = msg
 			break
 		}
 	}
@@ -1497,11 +1497,9 @@ func cmdClear(m Model, _ []string) (Model, tea.Cmd) {
 		m.appendLine(styleError.Render(fmt.Sprintf("✗ %v", err)))
 		return m, nil
 	}
-	if sysContent != "" {
-		newSess.Messages = append(newSess.Messages, adapter.Message{
-			Role:    adapter.RoleSystem,
-			Content: filerefs.StripSection(sysContent),
-		})
+	if system.Content != "" {
+		system.Content = filerefs.StripSection(system.Content)
+		newSess.Messages = append(newSess.Messages, system)
 	}
 	m.sess = newSess
 	m.activeFileRefs = nil

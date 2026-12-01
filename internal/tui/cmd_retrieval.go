@@ -39,7 +39,7 @@ const summaryHeading = "\n\n## Prior session context (summarized)\n"
 //     YOTTACODE.md and memory_save / memory_forget writes show up
 //     immediately. A load error is non-fatal — we keep the existing
 //     prompt so the turn can still fire.
-//  4. Compose [provider hint + memory] via SystemPromptFor, filtering
+//  4. Compose [provider hint + active skills + memory], filtering
 //     per-entry bodies down to the relevant subset.
 //  5. Re-append the preserved summary block (canonical order:
 //     base → memory → prior-convos → summary).
@@ -55,25 +55,20 @@ func (m *Model) rebuildSystemPromptForTurn(ctx context.Context, query string) {
 	if err != nil {
 		return
 	}
-	composed := composeSystemPrompt(m.baseSystemPrompt, m.providerProfile)
-	newSys := memory.SystemPromptForSemantic(ctx, composed, mem, query, m.fileCfg.Retrieval, m.embedClient)
+	composed := m.systemPromptHead()
+	prompt := memory.ComposeSystemPromptForSemantic(ctx, composed, mem, query, m.fileCfg.Retrieval, m.embedClient)
 	// Auto-recall: inject relevant excerpts from past sessions after the memory
 	// tail and before the preserved summary/refs blocks, keeping the canonical
 	// order base → memory → prior-convos → summary → refs. Regenerated fresh
 	// each turn (like the memory tail), so it is dropped and recomputed on the
 	// next rebuild rather than preserved. "" when nothing is relevant.
 	if block := m.priorConversationsBlock(ctx, query); block != "" {
-		newSys = strings.TrimRight(newSys, "\n") + priorConvosHeading + block
+		prompt.Content += priorConvosHeading + block
 	}
 	if summary != "" {
-		newSys = strings.TrimRight(newSys, "\n") + summaryHeading + summary
+		prompt.Content += summaryHeading + summary
 	}
-	m.sess.Messages[0].Content = newSys
-	// composed is the stable head; the memory tail (and any summary
-	// appended later) follow it. Marking the head length
-	// lets the Anthropic adapter cache the static prefix across turns
-	// even as the tail churns. See Message.CacheHeadBytes.
-	m.sess.Messages[0].CacheHeadBytes = len(composed)
+	m.sess.Messages[0] = prompt
 }
 
 // extractSummarySection returns the body (without heading) of the
