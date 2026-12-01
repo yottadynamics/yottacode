@@ -125,7 +125,7 @@ func TestRenderApprovalModal_HasNoPopupCloseGlyph(t *testing.T) {
 		t.Fatalf("approval modal should keep sharp decision-card corners, got %q", first)
 	}
 	if strings.Contains(first, "×") {
-		t.Fatalf("approval modal top border should not include a mouse-only close glyph, got %q", first)
+		t.Fatalf("approval modal top border should not include a close glyph, got %q", first)
 	}
 	if !strings.Contains(got, "Approval needed") || !strings.Contains(got, "move_file") {
 		t.Fatalf("approval modal should retain its labels inside the card, got %q", got)
@@ -282,6 +282,27 @@ func TestApprovalModal_ArrowKeysScrollLongPreview(t *testing.T) {
 	m, _ = m.updateApprovalScroll(tea.KeyPressMsg{Code: tea.KeyPgDown})
 	if m.approvalScrollOffset <= 1 {
 		t.Fatalf("PgDown should advance approvalScrollOffset, got %d", m.approvalScrollOffset)
+	}
+}
+
+func TestApprovalModal_MouseWheelScrollsLongPreview(t *testing.T) {
+	m := newTestModel(t)
+	m.width = 80
+	m.height = 12
+	m.enteredConversation = true
+	m.awaitingApproval = true
+	m.approvalTool = "run_bash"
+	m.approvalPreview = strings.Repeat("line\n", 40)
+	m.approvalArgs = `{"command":"` + strings.Repeat("line\\n", 40) + `"}`
+
+	box := renderApprovalModal(m)
+	ox, oy := m.popupOrigin(box)
+	m, cmd := applyMsg(m, tea.MouseWheelMsg{X: ox + 2, Y: oy + 2, Button: tea.MouseWheelDown})
+	if cmd != nil {
+		t.Fatalf("wheel scrolling approval preview should not resume the event pump")
+	}
+	if m.approvalScrollOffset != popupMouseWheelLines {
+		t.Fatalf("approvalScrollOffset = %d, want %d", m.approvalScrollOffset, popupMouseWheelLines)
 	}
 }
 

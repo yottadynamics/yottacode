@@ -467,23 +467,19 @@ func commitMCPRemove(m *Model) (Model, tea.Cmd) {
 
 // --- renderers ---------------------------------------------------------------
 
-func renderMCPPicker(p *mcpPickerState, width int, hits ...*pickerHits) string {
-	var h *pickerHits
-	if len(hits) > 0 {
-		h = hits[0]
-	}
+func renderMCPPicker(p *mcpPickerState, width int) string {
 	var body string
 	switch p.mode {
 	case mcpMenuMode:
-		body = renderMCPMenu(p, width, h)
+		body = renderMCPMenu(p, width)
 	case mcpListMode:
-		body = renderMCPServerList(p, "MCP servers", false, width, h)
+		body = renderMCPServerList(p, "MCP servers", false, width)
 	case mcpAddMode:
 		body = renderMCPAddForm(p, width)
 	case mcpRemoveMode:
-		body = renderMCPServerList(p, "Remove MCP server", true, width, h)
+		body = renderMCPServerList(p, "Remove MCP server", true, width)
 	case mcpLogsMode:
-		body = renderMCPServerList(p, "View server logs", false, width, h)
+		body = renderMCPServerList(p, "View server logs", false, width)
 	default:
 		body = styleEmpty.Render("(unknown picker state)")
 	}
@@ -495,14 +491,12 @@ func renderMCPPicker(p *mcpPickerState, width int, hits ...*pickerHits) string {
 	return body + "\n\n" + footer
 }
 
-func renderMCPMenu(p *mcpPickerState, width int, h *pickerHits) string {
+func renderMCPMenu(p *mcpPickerState, width int) string {
 	var b strings.Builder
 	b.WriteString(renderMenuHeader("MCP servers",
 		"Manage Model Context Protocol server lifecycle.", width))
 	b.WriteString("\n")
 	for i, item := range p.menuItems {
-		row := strings.Count(b.String(), "\n")
-		h.row(row, i)
 		b.WriteString(renderMenuItem(menuItemOpts{
 			Number:     i + 1,
 			Label:      item.Label,
@@ -516,7 +510,7 @@ func renderMCPMenu(p *mcpPickerState, width int, h *pickerHits) string {
 	return strings.TrimRight(b.String(), "\n")
 }
 
-func renderMCPServerList(p *mcpPickerState, title string, isRemove bool, width int, h *pickerHits) string {
+func renderMCPServerList(p *mcpPickerState, title string, isRemove bool, width int) string {
 	var b strings.Builder
 	desc := "View server status and tool counts. Press Enter to view logs."
 	if isRemove {
@@ -542,8 +536,6 @@ func renderMCPServerList(p *mcpPickerState, title string, isRemove bool, width i
 		default:
 			detail = styleMCPMeta.Render(srv.Status)
 		}
-		row := strings.Count(b.String(), "\n")
-		h.row(row, i)
 		b.WriteString(renderMenuItem(menuItemOpts{
 			Label:      srv.Name,
 			LabelWidth: 20,

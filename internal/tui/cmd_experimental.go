@@ -52,8 +52,8 @@ func (m Model) experimentalMaxScrollOffset() int {
 	return lines - m.experimentalVisibleLines()
 }
 
-// windowedExperimentalPanel keeps the /experimental popup bounded while still
-// allowing the whole catalog to be inspected with keyboard or mouse scrolling.
+// windowedExperimentalPanel keeps the /experimental popup bounded while the
+// full catalog remains available through keyboard scrolling.
 func (m Model) windowedExperimentalPanel() string {
 	if m.experimentalPanel == "" {
 		return m.experimentalPanel
@@ -67,7 +67,7 @@ func (m Model) windowedExperimentalPanel() string {
 	offset := min(max(m.experimentalScrollOffset, 0), total-visible)
 	end := min(total, offset+visible)
 	shown := strings.Join(allLines[offset:end], "\n")
-	hint := fmt.Sprintf("── %d-%d of %d lines · wheel/click ↑↓ · PgUp/PgDn ──", offset+1, end, total)
+	hint := fmt.Sprintf("── %d-%d of %d lines · ↑↓ · PgUp/PgDn ──", offset+1, end, total)
 	return shown + "\n" + styleHint.Render(hint)
 }
 

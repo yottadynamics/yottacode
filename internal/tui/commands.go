@@ -1523,10 +1523,9 @@ func cmdClear(m Model, _ []string) (Model, tea.Cmd) {
 	// Wipe the owned transcript so /clear lands on a clean canvas
 	// instead of tacking a confirmation line under the prior
 	// transcript, then re-emit the startup card as static transcript
-	// content. Keeping enteredConversation true is intentional: returning to
-	// the live launch hero would enable all-motion mouse capture and rebuild
-	// the startup card on every pointer event, which makes typing laggy in
-	// terminals that stream mouse-motion events. No terminal ClearScreen needed
+	// content. Keeping enteredConversation true preserves the conversation
+	// layout and wheel-only transcript mode while the clean session card is
+	// rendered into the owned transcript. No terminal ClearScreen is needed
 	// — the TUI owns the whole frame now, so an empty transcriptRows is all it
 	// takes for the next render to show a clean canvas.
 	m.transcriptRows = nil

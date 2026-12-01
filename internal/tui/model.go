@@ -203,8 +203,7 @@ type pendingTool struct {
 // conversation transcript viewport above the live footer. Native terminal
 // scrollback is unavailable inside alt-screen, so transcript history is kept in
 // transcriptRows and scrolled with PgUp/PgDn/Ctrl+Home/Ctrl+End or the mouse
-// wheel after the conversation starts. Other mouse gestures are deliberately
-// ignored so clicks, hover, and drag selection stay owned by the terminal.
+// wheel after the conversation starts. Controls remain keyboard-driven.
 type Model struct {
 	parentCtx context.Context
 	cfg       agent.LoopConfig
@@ -407,8 +406,8 @@ type Model struct {
 	// subagent dock: Tab (when no palette is open and subagents are
 	// running) focuses it, up/down move dockCursor among the running
 	// subagents, Enter opens the selected one's transcript, Esc exits.
-	// No mouse capture — keyboard-only keeps terminal text selection
-	// intact.
+	// The dock itself is keyboard-only; wheel capture is reserved for supported
+	// scrolling surfaces rather than control activation.
 	dockFocused bool
 	dockCursor  int
 
@@ -519,7 +518,7 @@ type Model struct {
 	recalledCount *atomic.Int32
 
 	// welcomeCursor is the selected row in the fresh-session launch menu.
-	// Keyboard arrows, hover, and clicks all move this cursor before invoking
+	// Keyboard arrows and shortcuts move this cursor before invoking
 	// the same command handlers the slash-command paths use.
 	welcomeCursor int
 
@@ -558,16 +557,6 @@ type Model struct {
 	// is non-nil, and run.go's shutdown path uses it to restore the
 	// original on exit.
 	originalTerminalBackground color.Color
-
-	// transcriptSelecting is true between a mouse-down over the
-	// transcript viewport and the matching mouse-up (transcript_select.go).
-	// Anchor is where the drag started; head is the current (or final,
-	// after release) drag point — both are (contentLineIndex, runeCol)
-	// pairs into transcriptRows, not screen coordinates, so the
-	// selection stays correct as the drag crosses scroll-adjusted rows.
-	transcriptSelecting                                         bool
-	transcriptSelectionAnchorLine, transcriptSelectionAnchorCol int
-	transcriptSelectionHeadLine, transcriptSelectionHeadCol     int
 
 	// transcript is an append-only record of every line we've emitted to the
 	// terminal. View() does NOT render it (lines live in terminal scrollback);
@@ -665,8 +654,8 @@ type Model struct {
 	// to the newest row. viewport.AtBottom() can flip false after the footer grows
 	// (live plan card, approval modal hint row, streaming preview) even though the
 	// user never intentionally scrolled away; keeping explicit follow intent avoids
-	// leaving new agent output just below the visible window until a mouse wheel
-	// event happens to snap the viewport back into range.
+	// leaving new agent output just below the visible window until the user
+	// scrolls back to the bottom.
 	transcriptFollow bool
 
 	// historyLines records every conversation line emitted via appendLine —
@@ -1077,11 +1066,6 @@ type Model struct {
 	// wide; visibility just swaps reverse-video on for the block.
 	cursorVisible bool
 
-	// cmdlineClickFlash briefly promotes the input frame border color after
-	// a mouse click lands in the cmdline. The pulse gives the terminal UI a
-	// tactile "this is focused" response without adding a persistent focus mode.
-	cmdlineClickFlash bool
-
 	// openAIAuthPending tracks an in-flight inline OAuth login from
 	// /provider add openai-auth. Non-nil between the URL-ready and
 	// done messages — the program holds it so a Ctrl-C path can
@@ -1158,8 +1142,6 @@ type prStatusMsg struct {
 // it for the lifetime of the process.
 type cursorBlinkMsg struct{}
 
-type cmdlineClickFlashDoneMsg struct{}
-
 // cursorBlinkInterval is the half-cycle between visible→invisible
 // transitions. 530ms matches the long-standing default in xterm and
 // most terminal emulators; faster reads as agitated, slower reads as
@@ -1171,14 +1153,6 @@ const cursorBlinkInterval = 530 * time.Millisecond
 func cursorBlinkCmd() tea.Cmd {
 	return tea.Tick(cursorBlinkInterval, func(time.Time) tea.Msg {
 		return cursorBlinkMsg{}
-	})
-}
-
-const cmdlineClickFlashDuration = 350 * time.Millisecond
-
-func cmdlineClickFlashCmd() tea.Cmd {
-	return tea.Tick(cmdlineClickFlashDuration, func(time.Time) tea.Msg {
-		return cmdlineClickFlashDoneMsg{}
 	})
 }
 
@@ -1394,7 +1368,7 @@ func New(parent context.Context, c Config) Model {
 		// constructed via viewport.New()), so it never picks up that
 		// constructor's default MouseWheelEnabled=true — set explicitly
 		// here so real mouse-wheel events (routed through viewport's own
-		// built-in tea.MouseWheelMsg handling, mouse.go) actually scroll.
+		// built-in tea.MouseWheelMsg handling in mouse_wheel.go can scroll.
 		transcriptViewport: viewport.Model{MouseWheelEnabled: true},
 		transcriptFollow:   true,
 		md:                 newMarkdownRenderer(80),
@@ -1470,8 +1444,7 @@ func (m Model) Init() tea.Cmd {
 	// thinking indicator is only visible during a turn (renderThinkingRow
 	// returns "" when !m.turnActive), so a perpetual 10Hz tick when idle
 	// just churns redraws of the live footer. Each redraw emits cursor
-	// and line-clear ANSI which can invalidate active mouse selections
-	// in scrollback on terminals/tmux. startTurn re-arms the tick.
+	// and line-clear ANSI, so startTurn re-arms the tick only when needed.
 	cmds := []tea.Cmd{
 		tea.ClearScreen,
 		textarea.Blink,
@@ -1589,10 +1562,6 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.cursorVisible = !m.cursorVisible
 		return m, cursorBlinkCmd()
-	}
-	if _, ok := msg.(cmdlineClickFlashDoneMsg); ok {
-		m.cmdlineClickFlash = false
-		return m, nil
 	}
 	if doctorResult, ok := msg.(doctorMsg); ok {
 		m.appendLine(formatDoctor(doctorResult.result))
@@ -2744,12 +2713,6 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, cmd
 		}
 
-	case tea.MouseClickMsg:
-		return m.handleMouseClick(msg)
-	case tea.MouseMotionMsg:
-		return m.handleMouseMotion(msg)
-	case tea.MouseReleaseMsg:
-		return m.handleMouseRelease(msg)
 	case tea.MouseWheelMsg:
 		return m.handleMouseWheel(msg)
 
@@ -3324,10 +3287,8 @@ func (m Model) View() tea.View {
 	v := tea.NewView(m.viewString())
 	v.WindowTitle = m.terminalTitle()
 	v.AltScreen = true
-	// Enable the narrowest mouse reporting only after the conversation starts so
-	// wheel events can scroll the owned transcript viewport. Clicks, releases,
-	// drags, and hover/motion events are ignored in update(); terminal text
-	// selection and popup safety decisions remain keyboard/native-terminal owned.
+	// Enable the narrowest mouse reporting after the conversation starts so
+	// wheel events can scroll supported surfaces. Controls remain keyboard-only.
 	if m.enteredConversation {
 		v.MouseMode = tea.MouseModeCellMotion
 	}
@@ -3675,8 +3636,8 @@ func (m Model) contextualKeyHints() []string {
 	case m.anyOverlayOpen():
 		// Full popups carry their own footer or close affordance. Do not add an
 		// extra below-popup hint row here: it changes the transcript viewport
-		// height while the popup is open and makes wheel/click no-ops look like
-		// scroll movement. Inline palettes and decision modals are handled above.
+		// height while the popup is open and can make unrelated transcript wheel
+		// movement look like popup scrolling. Inline palettes and decisions are above.
 		return nil
 	case m.turnActive:
 		hints := []string{"Shift+Tab: mode", "Enter: queue", "Esc: cancel", "Ctrl+J: new line"}
@@ -3706,10 +3667,8 @@ func (m Model) contextualKeyHints() []string {
 // footerPartsAboveInputFrame builds every part of the footer that
 // renders above the input frame — the live-turn/reasoning/streaming
 // preview, the live plan card, the thinking/summarizing row, and
-// aboveInputRows()'s banners/palette. Extracted out of renderFooter so
-// inputFrameOrigin (mouse.go) can measure exactly how many screen rows
-// sit above the input frame without re-deriving (and risking drift
-// from) this same conditional assembly.
+// aboveInputRows()'s banners/palette. Keeping this assembly centralized
+// prevents layout drift between footer measurement and rendering.
 func (m Model) footerPartsAboveInputFrame() []string {
 	var parts []string
 	// During an active turn the live footer carries: a leading blank row
@@ -3818,11 +3777,6 @@ func (m Model) renderInputFrame() string {
 		return m.textInput.View()
 	}
 	ruleStyle := lipgloss.NewStyle().Foreground(colorDim)
-	if m.cmdlineClickFlash {
-		// Pulse with a brighter version of the normal border hue. A different
-		// accent color read like a state change instead of tactile focus feedback.
-		ruleStyle = lipgloss.NewStyle().Foreground(cmdlineClickBorderColor)
-	}
 	boxW := m.width
 	innerW := boxW - 4 // space inside "│ " ... " │"
 	if innerW < 1 {
@@ -3893,32 +3847,16 @@ type inputVRow struct {
 
 // inputPromptW is the display width of the cmdline's prompt/indent
 // prefix ("› ") — shared by renderInputBody (which pads wrapped
-// continuation rows to the same width) and resolveInputClick (which
-// subtracts it back out of a click's screen column).
+// continuation rows to the same width).
 const inputPromptW = 2
 
 // inputMaxRows caps how many wrapped visual rows of the cmdline are
-// shown at once — shared by renderInputBody (which windows the wrapped
-// rows to this many) and resolveInputClick (which must window the exact
-// same way to map a click back to the right row).
+// shown at once.
 const inputMaxRows = 6
 
 // wrapInputRows wraps a possibly-multi-line textarea value at wrapW and
-// locates which resulting visual row holds the cursor
-// (cursorLogicalRow, cursorLogicalCol) — the same geometry
-// renderInputBody paints. Shared with resolveInputClick (cmdline_click.go)
-// so the two can never drift apart: a click is resolved against the
-// exact same row layout the click's own screen position was rendered
+// locates which resulting visual row holds the cursor for rendering.
 // from.
-//
-// For a large val, boundInputForWrapCost renumbers logical lines relative
-// to a trimmed window around the cursor (see its doc comment) — below its
-// size threshold (the overwhelmingly common case) val passes through
-// untouched and logical numbering matches the real document exactly, so
-// resolveInputClick's contract above holds. Past that threshold, returned
-// inputVRow.logical values are relative to the trimmed window, not the
-// true document; resolveInputClick would need to account for that offset
-// if it's ever wired back up for large inputs.
 func wrapInputRows(val string, wrapW, cursorLogicalRow, cursorLogicalCol int) (rows []inputVRow, cursorVisRow int) {
 	val, cursorLogicalRow, cursorLogicalCol = boundInputForWrapCost(val, wrapW, cursorLogicalRow, cursorLogicalCol)
 	for li, line := range strings.Split(val, "\n") {
@@ -4013,11 +3951,6 @@ func boundInputForWrapCost(val string, wrapW, cursorLogicalRow, cursorLogicalCol
 }
 
 // windowInputRows caps rows at maxRows, scrolling the window so
-// cursorVisRow (an index into the UNWINDOWED rows slice) stays in view.
-// Returns the windowed slice and windowStart — the unwindowed index that
-// windowed[0] corresponds to, which resolveInputClick needs to map a
-// clicked row (an index into the windowed/visible slice) back to the
-// right inputVRow.
 func windowInputRows(rows []inputVRow, cursorVisRow, maxRows int) (windowed []inputVRow, windowStart int) {
 	if len(rows) <= maxRows {
 		return rows, 0
@@ -7905,13 +7838,8 @@ func (m *Model) refreshTranscriptViewport() (deferred bool) {
 	start := time.Now()
 	m.transcriptSyncedAt = start
 	m.transcriptDirty = false
-	// Goes through applyTranscriptHighlight (transcript_select.go)
-	// rather than a bare SetContentLines so a selection made mid-stream
-	// (new agent output arriving while the user is dragging or has just
-	// finished) gets recomputed against the fresh rows instead of
-	// silently dropped. It's a no-op passthrough to plain content when
-	// no selection is active.
-	m.applyTranscriptHighlight()
+	// Refresh the viewport content after transcript updates.
+	m.transcriptViewport.SetContentLines(m.transcriptRows)
 	m.applyTranscriptFollowIntent()
 	m.transcriptSyncCost = time.Since(start)
 	return false

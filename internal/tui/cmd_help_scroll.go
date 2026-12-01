@@ -101,6 +101,6 @@ func (m Model) windowedHelpPanel() string {
 	offset := min(max(m.helpScrollOffset, 0), total-visible)
 	end := min(total, offset+visible)
 	shown := strings.Join(allRows[offset:end], "\n")
-	hint := fmt.Sprintf("── %d-%d of %d rows · wheel/click ↑↓ · PgUp/PgDn · End ──", offset+1, end, total)
+	hint := fmt.Sprintf("── %d-%d of %d rows · ↑↓ · PgUp/PgDn · End ──", offset+1, end, total)
 	return shown + "\n" + styleHint.Render(hint)
 }

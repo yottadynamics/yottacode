@@ -177,13 +177,9 @@ func commitThemeChoice(m Model, name string) (Model, tea.Cmd) {
 // terminal narrower than ~50 cols the two-pane layout degrades to a
 // stacked list-only render — the preview just isn't useful at that
 // size.
-func renderThemePicker(p *themePickerState, width int, hits ...*pickerHits) string {
-	var h *pickerHits
-	if len(hits) > 0 {
-		h = hits[0]
-	}
+func renderThemePicker(p *themePickerState, width int) string {
 	if width < 50 {
-		return renderThemePickerNarrow(p, h)
+		return renderThemePickerNarrow(p)
 	}
 	// leftWidth covers the longest theme name ("high-contrast" = 13)
 	// + the 2-col cursor marker + breathing room. 20 cols keeps the
@@ -199,13 +195,10 @@ func renderThemePicker(p *themePickerState, width int, hits ...*pickerHits) stri
 	}
 
 	header := renderMenuHeader("Themes", "↑↓ navigate · ↵ apply + persist · esc cancel", width)
-	// The list and preview panes sit side by side on the same rows —
-	// h.span (column-bounded, like a tab strip) keeps a click in the
-	// preview pane from resolving to a list row just because it shares
-	// that row's Y. h.row (whole-row) would be wrong here. rowOffset
-	// accounts for the header + blank line written ahead of the body.
+	// The list and preview panes sit side by side on the same rows. rowOffset
+	// accounts for the header and blank line written ahead of the body.
 	rowOffset := strings.Count(header+"\n\n", "\n")
-	left := renderThemeList(p, leftWidth, h, rowOffset)
+	left := renderThemeList(p, leftWidth, rowOffset)
 	right := renderThemePreviewPane(p, rightWidth)
 
 	gutter := lipgloss.NewStyle().Width(gutterWidth).Render(" ")
@@ -223,13 +216,13 @@ func renderThemePicker(p *themePickerState, width int, hits ...*pickerHits) stri
 // usable without packing two columns into space that can't hold
 // them. The hint at the bottom points users at /theme preview if
 // they want to see a sample anyway (one row at a time).
-func renderThemePickerNarrow(p *themePickerState, h *pickerHits) string {
+func renderThemePickerNarrow(p *themePickerState) string {
 	header := renderMenuHeader("Themes", "↑↓ navigate · ↵ apply · esc cancel", 46)
 	rowOffset := strings.Count(header+"\n", "\n")
 	var b strings.Builder
 	b.WriteString(header)
 	b.WriteString("\n")
-	b.WriteString(renderThemeList(p, 24, h, rowOffset))
+	b.WriteString(renderThemeList(p, 24, rowOffset))
 	b.WriteString("\n")
 	b.WriteString(styleHint.Render("  (widen terminal for live preview)"))
 	return strings.TrimRight(b.String(), "\n")
@@ -248,15 +241,11 @@ func renderThemePickerNarrow(p *themePickerState, h *pickerHits) string {
 // which made the arrow inconsistent across palettes. Pinning it to
 // Success keeps the "you are here" cue visually identical regardless
 // of the theme being previewed.
-func renderThemeList(p *themePickerState, width int, h *pickerHits, rowOffset int) string {
+func renderThemeList(p *themePickerState, width int, rowOffset int) string {
 	cursorArrow := lipgloss.NewStyle().Foreground(colorSuccess).Bold(true).Render("❯ ")
-	// Every rendered line is exactly 2 (marker) + (width-3) (padOrTruncate)
-	// = width-1 display cells wide — the actual rendered pane width,
-	// used to bound clicks to this pane and not the preview beside it.
-	paneWidth := width - 1
+	// Every rendered line has a stable width so the preview pane stays aligned.
 	var b strings.Builder
 	for i, name := range p.entries {
-		h.span(rowOffset+i, 0, paneWidth, i)
 		var marker, body string
 		switch {
 		case i == p.cursor:
@@ -392,4 +381,3 @@ func renderThemePreviewPane(p *themePickerState, width int) string {
 	b.WriteString("  " + styleThinking.Render("thinking · re-checking the coalesce boundary…"))
 	return strings.TrimRight(b.String(), "\n")
 }
-

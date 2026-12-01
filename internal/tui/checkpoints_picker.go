@@ -133,11 +133,7 @@ func (m Model) updateCheckpointsPicker(msg tea.KeyPressMsg) (Model, tea.Cmd) {
 // renderCheckpointsPicker draws the active screen (prompt list or
 // action menu). Width is reserved for future right-align columns;
 // today the rows use the same renderMenuItem helper as other pickers.
-func renderCheckpointsPicker(state *checkpointsPickerState, width int, hits ...*pickerHits) string {
-	var h *pickerHits
-	if len(hits) > 0 {
-		h = hits[0]
-	}
+func renderCheckpointsPicker(state *checkpointsPickerState, width int) string {
 	if state.picked != nil {
 		preview := truncatePromptPreview(state.picked.PromptPreview, 60)
 		header := renderMenuHeader(
@@ -153,8 +149,6 @@ func renderCheckpointsPicker(state *checkpointsPickerState, width int, hits ...*
 			}
 		}
 		for i, a := range checkpointsPickerActions {
-			row := strings.Count(body, "\n")
-			h.row(row, i)
 			body += renderMenuItem(menuItemOpts{
 				Label:      a.Label,
 				LabelWidth: maxLabel,
@@ -175,8 +169,6 @@ func renderCheckpointsPicker(state *checkpointsPickerState, width int, hits ...*
 	const maxPreview = 60
 	body := header + "\n"
 	for i, en := range state.entries {
-		row := strings.Count(body, "\n")
-		h.row(row, i)
 		body += renderMenuItem(menuItemOpts{
 			Label:      truncatePromptPreview(en.PromptPreview, maxPreview),
 			LabelWidth: maxPreview,

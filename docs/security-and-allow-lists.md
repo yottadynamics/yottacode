@@ -433,7 +433,9 @@ Rules support `allow`, `ask`, and `deny` policy. Explicit deny rules still apply
 
 ## Creating allow and deny rules from approvals
 
-When an approval modal appears, use the keyboard: press **`Y`** to approve once, **`S`** to allow for the rest of this session, **`A`** to save a derived *allow* rule, **`N`** to reject, or **`D`** to save a derived *deny* rule into `permissions.local.json`. The modal ignores mouse clicks, including the close glyph, so safety decisions cannot be delayed or mis-triggered by terminal mouse events. Every always/never/session path shows the exact rule before it takes effect.
+The TUI captures only the mouse wheel for transcript, memory-browse, and long ordinary approval-preview scrolling; all controls remain keyboard-only.
+
+When an approval modal appears, use the keyboard: press **`Y`** to approve once, **`S`** to allow for the rest of this session, **`A`** to save a derived *allow* rule, **`N`** to reject, or **`D`** to save a derived *deny* rule into `permissions.local.json`. Mouse input cannot activate approval actions; only a long ordinary preview responds to the wheel. Every always/never/session path shows the exact rule before it takes effect.
 
 `[S]` session and `[A]` always derive the identical pattern and share the same suppression rules (see below) — the only difference is where the rule lives. `[A]` appends it to `permissions.local.json`, so it survives restarts and is visible to `/permissions`. `[S]` keeps it in memory only, for the rest of the current process: nothing is written to disk, so it can't outlive the session, leak into a teammate's checkout, or need cleaning up later. Use `[S]` for a rule you only want for this one exploratory session; use `[A]` for one you'd make again next time.
 

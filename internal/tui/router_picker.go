@@ -721,13 +721,9 @@ func ensureProviderModel(cfg *config.Config, ref string) {
 
 // renderRouterPicker draws the menu, or the model sub-list when a row is
 // being filled.
-func renderRouterPicker(p *routerPickerState, width int, hits ...*pickerHits) string {
-	var h *pickerHits
-	if len(hits) > 0 {
-		h = hits[0]
-	}
+func renderRouterPicker(p *routerPickerState, width int) string {
 	if p.selecting != "" {
-		return renderRouterModelList(p, width, h)
+		return renderRouterModelList(p, width)
 	}
 	cursorArrow := lipgloss.NewStyle().Foreground(colorSuccess).Bold(true).Render("❯ ")
 	var b strings.Builder
@@ -747,8 +743,6 @@ func renderRouterPicker(p *routerPickerState, width int, hits ...*pickerHits) st
 	}
 	valueBudget := width - 14 - 4 // marker(2) + label(14) + gap(2)
 	for i, r := range rows {
-		row := strings.Count(b.String(), "\n")
-		h.row(row, i)
 		marker := "  "
 		label := stylePaletteItem.Render(padOrTruncate(r.label, 14))
 		if i == p.cursor {
@@ -785,7 +779,7 @@ func fallbackValue(chain []string) string {
 
 // renderRouterModelList draws the windowed model sub-list for the row being
 // filled, marking the current value with · and the cursor with ❯.
-func renderRouterModelList(p *routerPickerState, width int, h *pickerHits) string {
+func renderRouterModelList(p *routerPickerState, width int) string {
 	cursorArrow := lipgloss.NewStyle().Foreground(colorSuccess).Bold(true).Render("❯ ")
 	slot, isFB := parseSlotSel(p.selecting)
 	title := "Select " + slot + " model"
@@ -812,8 +806,6 @@ func renderRouterModelList(p *routerPickerState, width int, h *pickerHits) strin
 	}
 	for i := p.windowTop; i < end; i++ {
 		e := p.models[i]
-		row := strings.Count(b.String(), "\n")
-		h.row(row, i)
 		marker := "  "
 		label := stylePaletteItem.Render(e.label)
 		switch {

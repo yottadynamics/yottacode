@@ -969,21 +969,17 @@ func (m Model) commitProviderRemove() (Model, tea.Cmd) {
 
 // renderProviderPicker draws the overlay. Mode-specific render
 // functions share the bordered box and footer.
-func renderProviderPicker(p *providerPickerState, width int, hits ...*pickerHits) string {
-	var h *pickerHits
-	if len(hits) > 0 {
-		h = hits[0]
-	}
+func renderProviderPicker(p *providerPickerState, width int) string {
 	var body string
 	switch p.mode {
 	case providerMenuMode:
-		body = renderProviderMenu(p, width, h)
+		body = renderProviderMenu(p, width)
 	case providerUsePickerMode:
-		body = renderProviderUseList(p, width, "Switch provider", h)
+		body = renderProviderUseList(p, width, "Switch provider")
 	case providerRemovePickerMode:
-		body = renderProviderUseList(p, width, "Remove provider", h)
+		body = renderProviderUseList(p, width, "Remove provider")
 	case providerAddKindMode:
-		body = renderProviderAddKind(p, width, h)
+		body = renderProviderAddKind(p, width)
 	case providerAddFieldsMode:
 		body = renderProviderAddFields(p, width)
 	default:
@@ -1001,14 +997,12 @@ func renderProviderPicker(p *providerPickerState, width int, hits ...*pickerHits
 	return body + "\n\n" + footer
 }
 
-func renderProviderMenu(p *providerPickerState, width int, h *pickerHits) string {
+func renderProviderMenu(p *providerPickerState, width int) string {
 	var b strings.Builder
 	b.WriteString(renderMenuHeader("Provider",
 		"Manage configured providers. Pick an action to continue.", width))
 	b.WriteString("\n")
 	for i, item := range p.menuItems {
-		row := strings.Count(b.String(), "\n")
-		h.row(row, i)
 		b.WriteString(renderMenuItem(menuItemOpts{
 			Number:     i + 1,
 			Label:      item.Label,
@@ -1024,14 +1018,12 @@ func renderProviderMenu(p *providerPickerState, width int, h *pickerHits) string
 // renderProviderAddKind shows the catalog list — the first stage
 // of /provider Add. Each row carries the provider name plus its
 // short Note so the user can pick by purpose, not by URL.
-func renderProviderAddKind(p *providerPickerState, width int, h *pickerHits) string {
+func renderProviderAddKind(p *providerPickerState, width int) string {
 	var b strings.Builder
 	b.WriteString(renderMenuHeader("Add provider — pick a kind",
 		"Cloud providers need only an API key. Free-form endpoints (Ollama, custom) need URL + model + key.", width))
 	b.WriteString("\n")
 	for i, e := range p.addCatalog {
-		row := strings.Count(b.String(), "\n")
-		h.row(row, i)
 		desc := e.Note
 		b.WriteString(renderMenuItem(menuItemOpts{
 			Number:     i + 1,
@@ -1171,7 +1163,7 @@ func renderProviderAddModelExtras(p *providerPickerState) string {
 	return ""
 }
 
-func renderProviderUseList(p *providerPickerState, width int, title string, h *pickerHits) string {
+func renderProviderUseList(p *providerPickerState, width int, title string) string {
 	var b strings.Builder
 	desc := "Pick a provider to switch the running session to. Switching mid-session resets the provider's prompt cache — the next turn reprocesses full history."
 	if title == "Remove provider" {
@@ -1184,8 +1176,6 @@ func renderProviderUseList(p *providerPickerState, width int, title string, h *p
 		return strings.TrimRight(b.String(), "\n")
 	}
 	for i, prov := range p.providers {
-		row := strings.Count(b.String(), "\n")
-		h.row(row, i)
 		// Render the catalog identity (e.g. "nvidia-nim") when we can
 		// derive it from the profile name; falls back to Kind for
 		// hand-rolled or "custom" profiles that don't trace back to a

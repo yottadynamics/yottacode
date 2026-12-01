@@ -780,13 +780,9 @@ func stageSkillBodyForPager(sk skills.Skill) (string, error) {
 // skill with a check/uncheck glyph reflecting the working enablement
 // state, the skill name, its source tag, and a truncated description.
 // Cursor highlighting is handled by renderMenuItem.
-func renderSkillsPicker(state *skillsPickerState, width int, hits ...*pickerHits) string {
+func renderSkillsPicker(state *skillsPickerState, width int) string {
 	if width < 1 {
 		width = menuDividerWidth
-	}
-	var h *pickerHits
-	if len(hits) > 0 {
-		h = hits[0]
 	}
 	hint := "←/→ switches view · / filters · Enter installs · r refreshes catalog · Esc closes"
 	switch state.tab {
@@ -805,8 +801,7 @@ func renderSkillsPicker(state *skillsPickerState, width int, hits ...*pickerHits
 	// catalog's installed/enabled wording is self-explanatory.
 	tabIntro := styleMeta.Render(
 		"  Official status: not installed, installed, installed/enabled (available to the model this session). Custom and Bundled rows toggle model access; Custom rows can also be uninstalled (u).")
-	tabRow := strings.Count(header+"\n"+tabIntro+"\n\n", "\n")
-	body := header + "\n" + tabIntro + "\n\n" + renderSkillsTabs(state.tab, h, tabRow) + "\n"
+	body := header + "\n" + tabIntro + "\n\n" + renderSkillsTabs(state.tab) + "\n"
 	if state.filter != "" || state.filterMode {
 		filterLine := "  filter: " + state.filter
 		if state.filterMode {
@@ -884,8 +879,6 @@ func renderSkillsPicker(state *skillsPickerState, width int, hits ...*pickerHits
 		}
 		sourcePad := strings.Repeat(" ", max(0, sourceW-runeCount(source)))
 		label := mark + " " + name + namePad + " " + source + sourcePad
-		row := strings.Count(body, "\n")
-		h.row(row, i)
 		body += renderMenuItem(menuItemOpts{
 			Label:  label,
 			Desc:   truncateForRender(sk.Description, 80),
@@ -910,9 +903,7 @@ func renderSkillsPickerStatus(status string, width int) string {
 // renderSkillsTabs draws the tab bar shown above the catalog rows.
 // Active tab is bright + bracketed; inactive is muted. Plain text
 // only — no emoji, per the project's UI convention.
-//
-// h/row register each tab's clickable column span (nil-safe).
-func renderSkillsTabs(active skillsCatalogTab, h *pickerHits, row int) string {
+func renderSkillsTabs(active skillsCatalogTab) string {
 	tabs := []struct {
 		label string
 		tab   skillsCatalogTab
@@ -922,7 +913,6 @@ func renderSkillsTabs(active skillsCatalogTab, h *pickerHits, row int) string {
 		{"Custom", catalogTabCustom},
 	}
 	var parts []string
-	col := 2 // leading "  "
 	for _, t := range tabs {
 		var seg string
 		if t.tab == active {
@@ -930,8 +920,6 @@ func renderSkillsTabs(active skillsCatalogTab, h *pickerHits, row int) string {
 		} else {
 			seg = styleMeta.Render(" " + t.label + " ")
 		}
-		h.span(row, col, col+lipgloss.Width(seg), int(t.tab))
-		col += lipgloss.Width(seg) + 2 // "  " separator
 		parts = append(parts, seg)
 	}
 	return "  " + strings.Join(parts, "  ")

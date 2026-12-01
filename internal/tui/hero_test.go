@@ -59,7 +59,7 @@ func TestHero_StaysExitedAfterClear(t *testing.T) {
 	}
 }
 
-func TestClear_AppendsStaticWelcomeWithoutAllMotionMouse(t *testing.T) {
+func TestClear_AppendsStaticWelcomeAndPreservesWheelMode(t *testing.T) {
 	m := newTestModel(t)
 	m.enteredConversation = true
 	m.welcomeCursor = int(welcomeNewWorktree)
@@ -67,7 +67,7 @@ func TestClear_AppendsStaticWelcomeWithoutAllMotionMouse(t *testing.T) {
 	m, _ = cmdClear(m, nil)
 
 	if got := m.View().MouseMode; got != tea.MouseModeCellMotion {
-		t.Fatalf("View().MouseMode after /clear = %v, want MouseModeCellMotion to avoid all-motion mouse lag", got)
+		t.Fatalf("View().MouseMode after /clear = %v, want MouseModeCellMotion for wheel scrolling", got)
 	}
 	if rows := strings.Join(m.transcriptRows, "\n"); !strings.Contains(stripANSI(rows), "New worktree") {
 		t.Fatalf("/clear should append a static welcome card into the transcript; rows:\n%s", rows)

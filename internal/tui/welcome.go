@@ -50,9 +50,8 @@ func clampWelcomeCursor(cursor int) int {
 	return cursor
 }
 
-// welcomeVisible reports whether the launch card is currently an interactive
-// menu. Once a conversation starts, or while any overlay owns input, mouse
-// capture returns to the existing transcript/popup behavior.
+// welcomeVisible reports whether the keyboard-driven launch menu is active.
+// Conversation and overlay states use their own keyboard input routing.
 func (m Model) welcomeVisible() bool {
 	return !m.turnActive && !m.enteredConversation && m.isFreshSession() && !m.popupOpen() && !m.paletteOpen && !m.filePaletteOpen
 }

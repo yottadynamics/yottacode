@@ -197,19 +197,15 @@ func (m Model) updateRecallPreview(msg tea.KeyPressMsg) (Model, tea.Cmd) {
 	return m, nil
 }
 
-func renderRecallPicker(p *recallPickerState, width int, hits ...*pickerHits) string {
+func renderRecallPicker(p *recallPickerState, width int) string {
 	_ = width
-	var h *pickerHits
-	if len(hits) > 0 {
-		h = hits[0]
-	}
 	if p.preview {
 		return renderRecallPreview(p)
 	}
-	return renderRecallList(p, h)
+	return renderRecallList(p)
 }
 
-func renderRecallList(p *recallPickerState, h *pickerHits) string {
+func renderRecallList(p *recallPickerState) string {
 	var b strings.Builder
 	matchCount := 0
 	for _, g := range p.groups {
@@ -222,8 +218,6 @@ func renderRecallList(p *recallPickerState, h *pickerHits) string {
 		b.WriteString(styleEmpty.Render("  (no matches)"))
 	} else {
 		for i, g := range p.groups {
-			row := strings.Count(b.String(), "\n")
-			h.row(row, i)
 			b.WriteString(renderMenuItem(menuItemOpts{
 				Label:      recallGroupLabel(g),
 				LabelWidth: 28,
