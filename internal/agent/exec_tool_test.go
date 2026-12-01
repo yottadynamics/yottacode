@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
@@ -8,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestRunBashTool_EchoCapturesStdout(t *testing.T) {
@@ -136,12 +138,88 @@ func TestRunBashTool_TruncatesLargeStdout(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Execute: %v", err)
 	}
-	if !strings.Contains(out, "[output truncated]") {
+	if !strings.Contains(out, "[output truncated:") {
 		t.Errorf("expected truncation marker, got output of length %d", len(out))
 	}
 	if len(out) > runBashMaxStreamBytes+1024 {
 		t.Errorf("output length %d exceeds cap (%d) plus overhead", len(out), runBashMaxStreamBytes)
 	}
+}
+
+// Regression: build/test failures print at the END of the log. Truncation must
+// keep the tail, not just the head, or the model never sees the error.
+func TestRunBashTool_KeepsTailOfLargeOutput(t *testing.T) {
+	tool := &RunBashTool{Cwd: NewCwdRef(t.TempDir())}
+	out, err := tool.Execute(context.Background(), `{"command":"echo FIRST-LINE; yes filler | head -c 300000; echo; echo FINAL-ERROR >&2; echo LAST-LINE"}`)
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	for _, want := range []string{"FIRST-LINE", "LAST-LINE", "FINAL-ERROR", "[output truncated:"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output missing %q", want)
+		}
+	}
+}
+
+func TestHeadTailBuffer(t *testing.T) {
+	t.Run("under cap is verbatim", func(t *testing.T) {
+		var b headTailBuffer
+		b.Write([]byte("hello "))
+		b.Write([]byte("world"))
+		if got := b.String(); got != "hello world" {
+			t.Errorf("got %q", got)
+		}
+	})
+	t.Run("keeps head and tail, bounded memory, exact drop count", func(t *testing.T) {
+		var b headTailBuffer
+		total, lastIdx := 0, 0
+		// Chunk size doesn't divide the caps, so writes straddle head/tail/ring boundaries.
+		for i := 0; total < 500_000; i++ {
+			chunk := fmt.Appendf(nil, "line-%07d\n", i)
+			chunk = append(chunk, bytes.Repeat([]byte("x"), 37)...)
+			b.Write(chunk)
+			total += len(chunk)
+			lastIdx = i
+		}
+		if len(b.head) > runBashHeadBytes || len(b.tail) > runBashTailBytes {
+			t.Fatalf("buffers exceed caps: head=%d tail=%d", len(b.head), len(b.tail))
+		}
+		if b.dropped != total-runBashHeadBytes-runBashTailBytes {
+			t.Errorf("dropped=%d want %d", b.dropped, total-runBashHeadBytes-runBashTailBytes)
+		}
+		got := b.String()
+		if !strings.HasPrefix(got, "line-0000000\n") {
+			t.Errorf("head lost: %q", got[:20])
+		}
+		if !strings.HasSuffix(got, strings.Repeat("x", 37)) {
+			t.Errorf("tail lost")
+		}
+		// Tail must be contiguous and in order: the last full "line-N" marker is the final write.
+		last := fmt.Sprintf("line-%07d\n", lastIdx)
+		if !strings.Contains(got, last) {
+			t.Errorf("final line %q missing from tail", last)
+		}
+	})
+	t.Run("single oversized write", func(t *testing.T) {
+		var b headTailBuffer
+		big := append(bytes.Repeat([]byte("a"), 200_000), []byte("END")...)
+		b.Write(big)
+		got := b.String()
+		if !strings.HasSuffix(got, "aaaEND") || !strings.HasPrefix(got, "aaa") || !strings.Contains(got, "[output truncated:") {
+			t.Errorf("unexpected output shape (len %d)", len(got))
+		}
+	})
+	t.Run("String is idempotent and UTF-8 valid", func(t *testing.T) {
+		var b headTailBuffer
+		b.Write(bytes.Repeat([]byte("é"), 100_000)) // 2-byte runes: cuts land mid-rune
+		first, second := b.String(), b.String()
+		if first != second {
+			t.Errorf("String() not idempotent")
+		}
+		if !utf8.ValidString(first) {
+			t.Errorf("output is not valid UTF-8")
+		}
+	})
 }
 
 func TestRunBashTool_RejectsEmptyCommand(t *testing.T) {

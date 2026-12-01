@@ -1486,7 +1486,12 @@ func (t *AgentTool) buildChildRegistry(cfg *subagents.AgentConfig) *Registry {
 	out := NewRegistry()
 	for _, tool := range t.ParentRegistry.Tools() {
 		name := tool.Name()
-		if isDelegationTool(name) || isPlanBoundaryTool(name) || name == AskUserQuestionToolName {
+		// Worktree swaps are excluded: the child shares the parent's CwdRef and
+		// MutationLockRegistry, and the parent's own Agent call holds the
+		// cwd-stability read lock until the child returns, so a child swap would
+		// block on the exclusive lock until cancelled (and would move the
+		// parent's cwd if it ever got through).
+		if isDelegationTool(name) || isPlanBoundaryTool(name) || isWorktreeSwapTool(name) || name == AskUserQuestionToolName {
 			continue
 		}
 		if !cfg.ToolAllowed(name) {
@@ -1517,6 +1522,12 @@ func (t *AgentTool) buildChildRegistry(cfg *subagents.AgentConfig) *Registry {
 		out.Register(&ConsultAdvisorTool{Advisor: advisor, Model: advisorModel})
 	}
 	return out
+}
+
+// isWorktreeSwapTool reports whether name mutates the session's shared cwd and
+// therefore needs the exclusive cwd-stability lock.
+func isWorktreeSwapTool(name string) bool {
+	return name == "enter_worktree" || name == "exit_worktree"
 }
 
 func isDelegationTool(name string) bool {

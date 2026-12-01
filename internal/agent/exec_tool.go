@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/yottadynamics/yottacode/internal/sandboxcache"
 )
@@ -105,10 +106,16 @@ func (t *RunBashTool) PreviewCall(argsJSON string) string {
 
 // runBashMaxStreamBytes caps each of stdout/stderr so a runaway
 // command (e.g. `gh run view --log-failed` on a noisy CI job) can't
-// dump megabytes of raw text into the model's context. Matches the
-// 256 KiB ceiling used elsewhere for tool output (mediaMaxOutputBytes,
-// web_tools' fetch cap).
-const runBashMaxStreamBytes = 256 * 1024
+// dump megabytes of raw text into the model's context (~16K tokens per
+// stream at this size). When a stream exceeds it, the START and END are
+// kept and the middle is dropped: the head carries the command's own
+// banner/first error, the tail carries build/test failures, summaries and
+// exit diagnostics, which almost always come last.
+const (
+	runBashHeadBytes      = 16 * 1024
+	runBashTailBytes      = 48 * 1024
+	runBashMaxStreamBytes = runBashHeadBytes + runBashTailBytes
+)
 
 // Foreground run_bash deadline. Vars (not consts) so tests can exercise the
 // clamp without waiting out real wall-clock time; production code never
@@ -206,9 +213,9 @@ func (t *RunBashTool) Execute(ctx context.Context, argsJSON string) (string, err
 	defer cancel()
 
 	c := t.sandbox().Command(runCtx, preparedCommand, t.Cwd.Get())
-	var stdout, stderr bytes.Buffer
-	c.Stdout = &cappedWriter{buf: &stdout}
-	c.Stderr = &cappedWriter{buf: &stderr}
+	var stdout, stderr headTailBuffer
+	c.Stdout = &stdout
+	c.Stderr = &stderr
 
 	runErr := c.Run()
 	// Our deadline fired and the caller did not cancel: report it as a
@@ -324,8 +331,80 @@ func isPodmanSandboxLabel(label string) bool {
 	return label == podmanSandboxLabel || strings.HasPrefix(label, "[podman:")
 }
 
-// cappedWriter drops bytes past runBashMaxStreamBytes and emits a
-// `[output truncated]` notice in-band so the model sees the cap.
+// headTailBuffer is an io.Writer that retains at most runBashHeadBytes from the
+// start and runBashTailBytes from the end of everything written, in bounded
+// memory regardless of how much the command emits. String() joins them with an
+// in-band marker stating how many bytes were dropped. Not safe for concurrent
+// Write; exec.Cmd drives each of Stdout/Stderr from a single goroutine.
+type headTailBuffer struct {
+	head    []byte
+	tail    []byte // ring buffer of the most recent bytes, len <= runBashTailBytes
+	tailPos int    // next write index once tail is full
+	dropped int
+}
+
+func (b *headTailBuffer) Write(p []byte) (int, error) {
+	n := len(p)
+	if room := runBashHeadBytes - len(b.head); room > 0 {
+		take := min(room, len(p))
+		b.head = append(b.head, p[:take]...)
+		p = p[take:]
+	}
+	if len(p) == 0 {
+		return n, nil
+	}
+	// Anything that doesn't fit the ring evicts older tail bytes.
+	if len(p) >= runBashTailBytes {
+		b.dropped += len(b.tail) + len(p) - runBashTailBytes
+		b.tail = append(b.tail[:0], p[len(p)-runBashTailBytes:]...)
+		b.tailPos = 0
+		return n, nil
+	}
+	if len(b.tail) < runBashTailBytes {
+		fit := min(runBashTailBytes-len(b.tail), len(p))
+		b.tail = append(b.tail, p[:fit]...)
+		p = p[fit:]
+	}
+	// Ring is full (len(b.tail) == runBashTailBytes): overwrite the oldest bytes
+	// in contiguous chunks so a flooding command costs memcpy, not a per-byte loop.
+	for len(p) > 0 {
+		c := copy(b.tail[b.tailPos:], p)
+		p = p[c:]
+		b.tailPos = (b.tailPos + c) % runBashTailBytes
+		b.dropped += c
+	}
+	return n, nil
+}
+
+func (b *headTailBuffer) String() string {
+	if b.dropped == 0 {
+		return string(b.head) + string(b.tail)
+	}
+	tail := append(append([]byte(nil), b.tail[b.tailPos:]...), b.tail[:b.tailPos]...)
+	// Both cuts can land mid-rune; trim the partial rune so output stays valid UTF-8.
+	dropped := b.dropped
+	for len(tail) > 0 && !utf8.RuneStart(tail[0]) {
+		tail = tail[1:]
+		dropped++
+	}
+	head := b.head
+	for i := len(head) - 1; i >= 0 && i >= len(head)-utf8.UTFMax; i-- {
+		if utf8.RuneStart(head[i]) {
+			if !utf8.FullRune(head[i:]) {
+				dropped += len(head) - i
+				head = head[:i]
+			}
+			break
+		}
+	}
+	return fmt.Sprintf("%s\n…[output truncated: %d bytes omitted]\n%s", head, dropped, tail)
+}
+
+const cappedWriterMaxBytes = 256 * 1024
+
+// cappedWriter drops bytes past cappedWriterMaxBytes and emits a
+// `[output truncated]` notice in-band so the model sees the cap. Used by the
+// document tools, which parse stdout and need a stable (head-only) prefix.
 type cappedWriter struct {
 	buf       *bytes.Buffer
 	truncated bool
@@ -335,7 +414,7 @@ func (w *cappedWriter) Write(p []byte) (int, error) {
 	if w.truncated {
 		return len(p), nil
 	}
-	remaining := runBashMaxStreamBytes - w.buf.Len()
+	remaining := cappedWriterMaxBytes - w.buf.Len()
 	if remaining <= 0 {
 		w.buf.WriteString("\n…[output truncated]\n")
 		w.truncated = true

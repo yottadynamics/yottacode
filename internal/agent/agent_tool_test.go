@@ -416,6 +416,24 @@ func TestAgentTool_ExcludesPlanBoundaryTools(t *testing.T) {
 	}
 }
 
+// A child shares the parent's *CwdRef and *MutationLockRegistry. The parent's
+// Agent call holds the cwd-stability read lock for the child's entire run, so a
+// child enter_worktree/exit_worktree would spin on the exclusive lock until the
+// turn is cancelled — and would swap the parent's cwd out from under it anyway.
+func TestAgentTool_ExcludesWorktreeSwapTools(t *testing.T) {
+	cfg := subagents.AgentConfig{Name: "x", Description: "x", Prompt: "x", Source: "test"}
+	tool, parent := newTestAgentTool(t, []subagents.AgentConfig{cfg}, nil, false)
+	cwd := &CwdRef{}
+	parent.Register(&EnterWorktreeTool{Cwd: cwd})
+	parent.Register(&ExitWorktreeTool{Cwd: cwd})
+	child := tool.buildChildRegistry(&cfg)
+	for _, name := range []string{"enter_worktree", "exit_worktree"} {
+		if _, ok := child.Get(name); ok {
+			t.Errorf("child registry should not contain %s", name)
+		}
+	}
+}
+
 func TestAgentTool_AppliesToolAllowlist(t *testing.T) {
 	cfg := subagents.AgentConfig{
 		Name:        "readonly",

@@ -177,6 +177,11 @@ type LoopConfig struct {
 	// provider rejects the request. nil disables it; the TUI and oneshot
 	// leave it unset and manage context at their own boundaries.
 	Compaction *CompactionConfig
+
+	// StreamIdleTimeout aborts a model stream that sends nothing for this long
+	// (a live-but-silent server or proxy). 0 uses the default (see
+	// DefaultStreamIdleTimeout / StreamIdleTimeoutEnv); negative disables it.
+	StreamIdleTimeout time.Duration
 }
 
 // UserMessage is an additive user instruction queued while a turn is
@@ -705,31 +710,66 @@ func streamIteration(
 	// edits (user manually tweaks the plan in $EDITOR mid-session).
 	// Done per-iteration on a local slice so the persisted history
 	// stays untouched.
-	msgs := history
-	if planActive {
-		body := readPlanFileForAddendum(cfg.PlanMode.PlanFile)
-		msgs = append([]adapter.Message{{
-			Role:    adapter.RoleSystem,
-			Content: fmt.Sprintf(PlanModeAddendum, cfg.PlanMode.PlanFile, body),
-		}}, history...)
-	}
-	// When this turn is a /loop prose iteration, prepend the loop-assessment
+	//
+	// Addenda go AFTER the leading system message(s), not before: they churn
+	// (the plan body changes on every plan edit) while the base system prompt is
+	// static and carries the provider cache breakpoint, so placing them first
+	// would invalidate that whole cached prefix on every change.
+	var addenda []adapter.Message
+	// When this turn is a /loop prose iteration, add the loop-assessment
 	// addendum so the model evaluates whether the loop's goal is met and ends it
 	// via loop_control instead of re-running the same prompt forever. Local
 	// slice only — never persisted (same as the plan addendum).
 	if loopActive {
-		msgs = append([]adapter.Message{{
+		addenda = append(addenda, adapter.Message{
 			Role:    adapter.RoleSystem,
 			Content: fmt.Sprintf(LoopIterationAddendum, cfg.LoopControl.Context()),
-		}}, msgs...)
+		})
 	}
+	if planActive {
+		body := readPlanFileForAddendum(cfg.PlanMode.PlanFile)
+		addenda = append(addenda, adapter.Message{
+			Role:    adapter.RoleSystem,
+			Content: fmt.Sprintf(PlanModeAddendum, cfg.PlanMode.PlanFile, body),
+		})
+	}
+	msgs := insertAfterLeadingSystem(history, addenda)
 	// Defensive normalization: never send two assistant turns in a row
 	// (Gemini rejects it; Claude 4.6+ treats it as prefill). No-op for an
 	// already-alternating history — see mergeAdjacentAssistant.
 	msgs = mergeAdjacentAssistant(msgs)
 	msgs = repairOrphanedToolCalls(msgs)
 	start := time.Now()
-	stream := cfg.Adapter.ChatStream(ctx, msgs, tools)
+
+	// Stall watchdog: a server (or proxy) that keeps the connection open but
+	// stops sending would otherwise hang the turn until the user cancels. The
+	// stream gets its own cancelable ctx; the timer is re-armed on every event
+	// and cancels only that child ctx, so the parent ctx still distinguishes a
+	// user cancel (parent done) from a stall (only the child done).
+	idle := resolveStreamIdleTimeout(cfg.StreamIdleTimeout)
+	streamCtx, cancelStream := context.WithCancel(ctx)
+	defer cancelStream()
+	var stalled atomic.Bool
+	stallCh := make(chan struct{}) // closed by the watchdog; never closed when the watchdog is disabled
+	var idleTimer *time.Timer
+	if idle > 0 {
+		idleTimer = time.AfterFunc(idle, func() {
+			if stalled.CompareAndSwap(false, true) {
+				close(stallCh)
+			}
+			cancelStream()
+		})
+		defer idleTimer.Stop()
+	}
+	// stallErr maps a stream failure to *StreamStalledError when the watchdog
+	// (not the user) ended it; otherwise it returns err unchanged.
+	stallErr := func(err error) error {
+		if stalled.Load() && ctx.Err() == nil {
+			return &StreamStalledError{Idle: idle}
+		}
+		return err
+	}
+	stream := cfg.Adapter.ChatStream(streamCtx, msgs, tools)
 
 	// firstTokenAt is the wall-clock moment the first visible content or
 	// reasoning token arrived — time-to-first-token. Left zero (and
@@ -760,7 +800,23 @@ func streamIteration(
 	// half-parsed JSON args) is fragile.
 	var final *adapter.Message
 	var contentBuf strings.Builder
-	for ev := range stream {
+recv:
+	for {
+		var ev adapter.StreamEvent
+		select {
+		case e, ok := <-stream:
+			if !ok {
+				break recv
+			}
+			ev = e
+		case <-stallCh:
+			// Don't wait for the adapter to notice the cancel: one that ignores
+			// ctx while blocked in a read would otherwise hang the loop here.
+			return partialAssistantMessage(&contentBuf), stallErr(ctx.Err())
+		}
+		if idleTimer != nil {
+			idleTimer.Reset(idle)
+		}
 		switch ev.Kind {
 		case adapter.EventReasoning:
 			if firstTokenAt.IsZero() {
@@ -803,10 +859,13 @@ func streamIteration(
 		case adapter.EventDone:
 			final = ev.Final
 		case adapter.EventErr:
-			return partialAssistantMessage(&contentBuf), ev.Err
+			return partialAssistantMessage(&contentBuf), stallErr(ev.Err)
 		}
 	}
 	if final == nil {
+		if err := stallErr(nil); err != nil {
+			return partialAssistantMessage(&contentBuf), err
+		}
 		// Stream channel closed without EventDone. If ctx was cancelled
 		// the adapter is allowed to bail without emitting Done — treat
 		// it as an interrupt and surface whatever we buffered. Otherwise
@@ -829,6 +888,24 @@ func streamIteration(
 	wallTime := time.Since(start).Milliseconds()
 	final.WallTimeMS = &wallTime
 	return final, nil
+}
+
+// insertAfterLeadingSystem returns a new slice with extra placed immediately
+// after the run of system messages at the start of history (before the first
+// non-system message). history is never modified; with no extras it is returned
+// as-is.
+func insertAfterLeadingSystem(history, extra []adapter.Message) []adapter.Message {
+	if len(extra) == 0 {
+		return history
+	}
+	i := 0
+	for i < len(history) && history[i].Role == adapter.RoleSystem {
+		i++
+	}
+	out := make([]adapter.Message, 0, len(history)+len(extra))
+	out = append(out, history[:i]...)
+	out = append(out, extra...)
+	return append(out, history[i:]...)
 }
 
 // partialAssistantMessage returns nil when no content has been buffered
@@ -1406,7 +1483,7 @@ approved:
 	// is a separate RWMutex rather than routed through Acquire's per-path
 	// claims — a shared sentinel path there would serialize every
 	// mutation against every other one, not just against a cwd swap.
-	isWorktreeSwap := tool.Name() == "enter_worktree" || tool.Name() == "exit_worktree"
+	isWorktreeSwap := isWorktreeSwapTool(tool.Name())
 	if isWorktreeSwap {
 		release, err := cfg.MutationLocks.LockCwdStability(ctx)
 		if err != nil {

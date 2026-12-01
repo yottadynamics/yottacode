@@ -39,6 +39,33 @@ ollama pull qwen3.5:latest
 
 Use `http://localhost:11434/v1` as the base URL.
 
+## Gemini `HTTP 429` or `HTTP 503`
+
+yottacode retries Gemini requests twice (three attempts in all) on `429`, `500`,
+`502`, `503`, `504` and dropped connections, before any output has streamed. When
+the response says how long to wait (`Retry-After` or Gemini's retry hint), it waits
+that long if it is 30 seconds or less. A longer wait, such as a daily or per-minute
+quota that resets in minutes or hours, is not retried: the error is shown
+immediately with Google's own message, e.g. `HTTP 429 RESOURCE_EXHAUSTED: … Please
+retry in 3600s`. In that case wait for the quota to reset, switch model, or use a
+key with a higher tier. Errors such as `400`, `401` and `403` are never retried.
+
+## `model stream stalled: no data received for …`
+
+The provider kept the connection open but sent nothing for 10 minutes, so
+yottacode cancelled the request instead of waiting forever. Resend the message to
+retry. A dead connection is detected much sooner by the operating system and
+reports an ordinary connection error; this only covers a live but silent server
+or proxy.
+
+If a model legitimately reasons for longer than that without emitting anything,
+raise the limit or turn the watchdog off with an environment variable:
+
+```bash
+export YOTTACODE_STREAM_IDLE_TIMEOUT=30m   # any Go duration
+export YOTTACODE_STREAM_IDLE_TIMEOUT=off   # disable (or 0)
+```
+
 ## Model not visible
 
 Run:
