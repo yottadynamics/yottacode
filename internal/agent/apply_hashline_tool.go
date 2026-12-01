@@ -69,6 +69,20 @@ func (t *ApplyHashlineTool) Schema() map[string]any {
 
 func (t *ApplyHashlineTool) RequiresApproval(string) bool { return true }
 
+// PrevalidateArgs rejects malformed hashline calls before permission evaluation
+// or approval. The target path is intentionally required at the top level: a
+// receipt or hunk-local value must never implicitly choose the file to mutate.
+func (t *ApplyHashlineTool) PrevalidateArgs(argsJSON string) error {
+	a, err := parseApplyHashlineArgs(argsJSON)
+	if err != nil {
+		return fmt.Errorf("apply_hashline: invalid args: %w", err)
+	}
+	if strings.TrimSpace(a.Path) == "" {
+		return fmt.Errorf("apply_hashline: path must be a non-empty top-level field")
+	}
+	return nil
+}
+
 // PathsToSnapshot reports the target file so checkpoints can restore the
 // pre-edit content if the approved patch needs to be rewound.
 func (t *ApplyHashlineTool) PathsToSnapshot(cwd, argsJSON string) []string {
@@ -89,6 +103,9 @@ func (t *ApplyHashlineTool) PreviewCall(argsJSON string) string {
 }
 
 func (t *ApplyHashlineTool) Execute(ctx context.Context, argsJSON string) (string, error) {
+	if err := t.PrevalidateArgs(argsJSON); err != nil {
+		return "", err
+	}
 	var preview applyHashlineArgs
 	if err := json.Unmarshal([]byte(argsJSON), &preview); err != nil {
 		return "", fmt.Errorf("apply_hashline: invalid args: %w", err)
@@ -105,7 +122,7 @@ func (t *ApplyHashlineTool) executeUnlocked(ctx context.Context, argsJSON, resol
 	if err != nil {
 		return "", fmt.Errorf("apply_hashline: invalid args: %w", err)
 	}
-	if a.Path == "" {
+	if strings.TrimSpace(a.Path) == "" {
 		return "", fmt.Errorf("apply_hashline: path is required")
 	}
 	p := resolvedPath
