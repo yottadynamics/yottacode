@@ -347,6 +347,10 @@ func (b *Builder) Build(ctx context.Context, spec SessionSpec) (*Runtime, error)
 		ad = routerAdapters.Advisor
 		if routerAdapters.AdvisorModel != "" {
 			opts.Model = routerAdapters.AdvisorModel
+			// The main conversation now runs on the advisor's provider, so every
+			// consumer of opts below (pricing, session record, TUI connection
+			// fields, effort rebuilds) must see that provider, not [active]'s.
+			adoptProviderProfile(&opts, fileCfg, routerAdapters.AdvisorRef)
 		}
 	} else if router != nil {
 		ad = router
@@ -773,6 +777,28 @@ func startMCPAndRegisterTools(ctx context.Context, rt *Runtime, mcpManager *mcpp
 				Client:      client,
 			})
 		}
+	}
+}
+
+// adoptProviderProfile points opts' provider identity and connection fields at
+// the profile named by ref ("<provider>:<model>"). A ref that no longer parses or
+// resolves leaves opts untouched, matching the router's own stale-ref tolerance.
+func adoptProviderProfile(opts *cli.ChatOptions, fileCfg config.Config, ref string) {
+	name, _, err := config.ParseCandidate(ref)
+	if err != nil {
+		return
+	}
+	p := fileCfg.FindProvider(name)
+	if p == nil {
+		return
+	}
+	opts.Provider = p.Name
+	opts.ProviderKind = p.Kind
+	opts.BaseURL = p.BaseURL
+	opts.Headers = cloneStringMap(p.Headers)
+	opts.APIKey = ""
+	if p.APIKeyEnv != "" {
+		opts.APIKey = os.Getenv(p.APIKeyEnv)
 	}
 }
 

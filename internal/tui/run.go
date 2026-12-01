@@ -288,6 +288,9 @@ func Run(ctx context.Context, opts cli.ChatOptions, updateCheck ...<-chan update
 	branch := gitBranch(ctx, cwd)
 	gitStatus := gitAheadBehind(ctx, cwd)
 
+	// Connection fields for the model the session actually starts on.
+	opts = adoptRuntimeConnection(opts, rt.ChatOptions)
+
 	model := New(ctx, Config{
 		Cfg:                    cfg,
 		Session:                rt.Session,
@@ -300,7 +303,8 @@ func Run(ctx context.Context, opts cli.ChatOptions, updateCheck ...<-chan update
 		BaseURL:                opts.BaseURL,
 		APIKey:                 opts.APIKey,
 		Provider:               opts.ProviderKind,
-		ProviderLabel:          wizard.CatalogIdentity(fileCfg.Active.Provider),
+		ProviderLabel:          wizard.CatalogIdentity(startupProfile(rt, fileCfg)),
+		ActiveProfile:          startupProfile(rt, fileCfg),
 		ReasoningEffort:        opts.ReasoningEffort,
 		EnableWebSearch:        opts.EnableWebSearch,
 		DisableWebSearch:       opts.DisableWebSearch,
@@ -679,6 +683,29 @@ func routerAdvisorModel(ra *cli.RouterAdapters) string {
 		return ""
 	}
 	return ra.AdvisorModel
+}
+
+// startupProfile is the config profile the session actually starts on: the
+// runtime resolves it (agentruntime moves it to the advisor's provider when
+// advisor routing starts the session on the advisor model), falling back to
+// [active].provider when the runtime did not record one.
+func startupProfile(rt *agentruntime.Runtime, fileCfg config.Config) string {
+	if rt != nil && rt.ChatOptions.Provider != "" {
+		return rt.ChatOptions.Provider
+	}
+	return fileCfg.Active.Provider
+}
+
+// adoptRuntimeConnection copies the connection fields agentruntime resolved
+// for the startup model into the TUI's options, so the TUI addresses the same
+// endpoint, key and headers the session's adapter was built with.
+func adoptRuntimeConnection(opts, resolved cli.ChatOptions) cli.ChatOptions {
+	opts.Provider = resolved.Provider
+	opts.ProviderKind = resolved.ProviderKind
+	opts.BaseURL = resolved.BaseURL
+	opts.APIKey = resolved.APIKey
+	opts.Headers = resolved.Headers
+	return opts
 }
 
 func routerAdvisorRef(ra *cli.RouterAdapters) string {

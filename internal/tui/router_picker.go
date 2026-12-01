@@ -12,6 +12,7 @@ import (
 	"github.com/yottadynamics/yottacode/internal/catalog"
 	"github.com/yottadynamics/yottacode/internal/cli"
 	"github.com/yottadynamics/yottacode/internal/config"
+	"github.com/yottadynamics/yottacode/internal/wizard"
 )
 
 // routerModelEntry is one selectable model in the picker's fast/smart
@@ -585,6 +586,10 @@ func (m Model) switchActiveModelToRef(ref string) (Model, tea.Cmd) {
 	if p.Kind != "" {
 		m.provider = p.Kind
 	}
+	// The status bar prints providerLabel, not provider/baseURL; leaving it
+	// stale shows the new model under the previous provider's name.
+	m.providerLabel = wizard.CatalogIdentity(p.Name)
+	m.activeProfile = p.Name
 	m.opts.Headers = cloneHeaders(p.Headers)
 	m.apiKey = ""
 	if p.APIKeyEnv != "" {
@@ -648,6 +653,8 @@ func (m Model) switchActiveModelToRouterRole(role string) (Model, tea.Cmd) {
 			if p.Kind != "" {
 				m.provider = p.Kind
 			}
+			m.providerLabel = wizard.CatalogIdentity(p.Name)
+			m.activeProfile = p.Name
 			m.opts.Headers = cloneHeaders(p.Headers)
 			m.apiKey = ""
 			if p.APIKeyEnv != "" {

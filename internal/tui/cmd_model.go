@@ -31,7 +31,11 @@ func cmdModel(m Model, args []string) (Model, tea.Cmd) {
 	}
 	if strings.EqualFold(args[0], "list") {
 		showAll := len(args) >= 2 && strings.EqualFold(args[1], "all")
-		m.appendLine(formatModelList(loadConfigForCommand(m), m.modelName, showAll))
+		// List the provider the session is running on, which advisor routing can
+		// make differ from the saved [active].provider.
+		cfg := loadConfigForCommand(m)
+		cfg.Active.Provider = m.runningProfileName(cfg)
+		m.appendLine(formatModelList(cfg, m.modelName, showAll))
 		return m, nil
 	}
 	return modelShortcutSwitch(m, args[0])
@@ -87,6 +91,9 @@ func modelShortcutSwitch(m Model, newTag string) (Model, tea.Cmd) {
 	m.opts.Headers = newHeaders
 	m.provider = newProvider
 	m.providerLabel = newProviderLabel
+	if switchedProfile != "" {
+		m.activeProfile = switchedProfile
+	}
 	acfg := m.adapterConfig(newTag, newBaseURL)
 	ad := adapter.NewWithConfig(acfg)
 	m.cfg.Adapter = ad

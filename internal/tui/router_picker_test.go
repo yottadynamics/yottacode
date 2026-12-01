@@ -704,7 +704,11 @@ base_url = "https://other.example/v1"
 		t.Fatal(err)
 	}
 	m := Model{opts: cli.ChatOptions{Headers: map[string]string{"Stale": "value"}}, cfg: agent.LoopConfig{}, transcript: &strings.Builder{}}
+	m.providerLabel = "nvidia-nim"
 	m, _ = m.switchActiveModelToRef("openrouter:model")
+	if m.providerLabel != "openrouter" {
+		t.Fatalf("providerLabel = %q, want openrouter", m.providerLabel)
+	}
 	if m.opts.Headers["HTTP-Referer"] != "https://yottacode.ai" {
 		t.Fatalf("OpenRouter headers missing: %#v", m.opts.Headers)
 	}

@@ -622,6 +622,7 @@ func providerUse(m Model, name string) (Model, tea.Cmd) {
 	m.modelName = newModel
 	m.provider = string(detectKindAsProvider(p.Kind))
 	m.providerLabel = wizard.CatalogIdentity(p.Name)
+	m.activeProfile = p.Name
 	acfg := m.adapterConfig(newModel, p.BaseURL)
 	ad := adapter.NewWithConfig(acfg)
 	m.cfg.Adapter = ad
@@ -909,6 +910,7 @@ func invalidateAdapter(m Model) Model {
 	m.apiKey = ""
 	m.provider = ""
 	m.providerLabel = ""
+	m.activeProfile = ""
 	m.providerProfile = adapter.ProviderProfile{}
 	m.sess.Model = ""
 	return m

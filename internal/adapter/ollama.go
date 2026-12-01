@@ -99,6 +99,9 @@ func newChatAdapter(cfg Config, extra ...option.RequestOption) *chatAdapter {
 		// show live per-minute token/request headroom. Local providers
 		// (Ollama) don't emit these; recordRateLimit no-ops there.
 		option.WithMiddleware(recordRateLimitMiddleware(profile.Provider)),
+		// Drop empty SSE events (keepalives) the SDK would otherwise fail on
+		// with "unexpected end of JSON input".
+		option.WithMiddleware(dropEmptySSEMiddleware),
 	)
 	opts = append(opts, extra...)
 	c := openai.NewClient(opts...)
