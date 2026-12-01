@@ -327,6 +327,60 @@ default_model = "other-model"
 	}
 }
 
+// openai-auth model discovery is account-scoped and can advance independently
+// of the static [[providers.models]] snapshot in config.toml. Enter must accept
+// a newly probed model shown by /model even when that stale config list only
+// contains older GPT generations.
+func TestModelPicker_OpenAIAuthSelectsNewlyDiscoveredModel(t *testing.T) {
+	m := newTestModel(t)
+	seedConfigTOML(t, `
+[active]
+provider = "openai-auth"
+default_model = "gpt-5.6-terra"
+
+[[providers]]
+name = "openai-auth"
+kind = "openai-auth"
+base_url = "https://chatgpt.com/backend-api/codex"
+default_model = "gpt-5.5"
+
+  [[providers.models]]
+  name = "gpt-5.5"
+`)
+	cfg, err := config.LoadDefault()
+	if err != nil {
+		t.Fatalf("LoadDefault: %v", err)
+	}
+	prov := *cfg.FindProvider("openai-auth")
+	m.modelName = "gpt-5.6-terra"
+	m.activeProfile = "openai-auth"
+	m.pickerList = stubPickerList([]catalog.Model{
+		{ID: "gpt-6.0-terra", Provider: "openai-auth"},
+		{ID: "gpt-5.6-terra", Provider: "openai-auth"},
+	}, nil)
+
+	cmd := m.openModelPicker(prov)
+	m, _ = applyMsg(m, cmd())
+	if got := m.modelPicker.entries[m.modelPicker.cursor].ID; got != "gpt-5.6-terra" {
+		t.Fatalf("cursor = %q, want current model", got)
+	}
+	m, _ = applyMsg(m, tea.KeyPressMsg{Code: tea.KeyUp})
+	m, _ = applyMsg(m, tea.KeyPressMsg{Code: tea.KeyEnter})
+	if m.modelPickerOpen {
+		t.Fatal("Enter should close the picker")
+	}
+	if m.modelName != "gpt-6.0-terra" {
+		t.Fatalf("modelName = %q, want gpt-6.0-terra", m.modelName)
+	}
+	saved, err := config.LoadDefault()
+	if err != nil {
+		t.Fatalf("reload config: %v", err)
+	}
+	if saved.Active.DefaultModel != "gpt-6.0-terra" {
+		t.Fatalf("saved active model = %q, want gpt-6.0-terra", saved.Active.DefaultModel)
+	}
+}
+
 func TestModelChoice_ReplacesProviderHeaders(t *testing.T) {
 	m := newTestModel(t)
 	m.opts.Headers = map[string]string{"Stale": "value"}

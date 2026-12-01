@@ -301,6 +301,28 @@ func TestSetActiveModel_FreeFormProviderSkipsCatalogCheck(t *testing.T) {
 	}
 }
 
+func TestSetActiveModel_AccountDiscoveredProviderSkipsStaleConfigCatalog(t *testing.T) {
+	for _, kind := range []string{"openai-auth", "copilot"} {
+		t.Run(kind, func(t *testing.T) {
+			cfg := config.Config{
+				Active: config.Active{Provider: kind},
+				Providers: []config.Provider{{
+					Name: kind, Kind: kind, BaseURL: "https://example.test",
+					DefaultModel: "old-model",
+					Models:       []config.Model{{Name: "old-model"}},
+				}},
+			}
+			updated, err := SetActiveModel(cfg, "newly-discovered-model")
+			if err != nil {
+				t.Fatalf("account-discovered provider should trust refreshed auth catalog: %v", err)
+			}
+			if updated.Active.DefaultModel != "newly-discovered-model" {
+				t.Fatalf("DefaultModel = %q, want newly-discovered-model", updated.Active.DefaultModel)
+			}
+		})
+	}
+}
+
 func TestSetActiveModel_NoActiveProviderErrors(t *testing.T) {
 	cfg := config.Config{
 		Providers: []config.Provider{{Name: "x", Kind: "anthropic", BaseURL: "y"}},
