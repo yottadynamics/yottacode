@@ -818,3 +818,40 @@ func TestSelect_BM25_DefaultStrategyIsBM25(t *testing.T) {
 		t.Errorf("default strategy should behave like BM25; got %+v", out)
 	}
 }
+
+func TestLoaded_ForColdStart(t *testing.T) {
+	l := Loaded{
+		UserText:           "prefs",
+		ProjectText:        "proj",
+		UserMemoryIndex:    "- [a](a.md) — hook",
+		ProjectMemoryIndex: "- [b](b.md) — hook",
+		UserMemories:       []MemoryEntry{{Name: "a", Body: "USER-BODY"}},
+		ProjectMemories:    []MemoryEntry{{Name: "b", Body: "PROJECT-BODY"}},
+	}
+
+	// Retrieval on: bodies dropped, everything else (indexes, USER.md,
+	// YOTTACODE.md) kept — bodies arrive per turn via the query.
+	got := l.ForColdStart(config.RetrievalConfig{Enabled: true})
+	out := SystemPrompt("base", got)
+	for _, want := range []string{"prefs", "proj", "a.md", "b.md"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("cold-start prompt lost %q", want)
+		}
+	}
+	for _, bad := range []string{"USER-BODY", "PROJECT-BODY"} {
+		if strings.Contains(out, bad) {
+			t.Errorf("cold-start prompt still carries body %q", bad)
+		}
+	}
+	if len(l.UserMemories) != 1 || len(l.ProjectMemories) != 1 {
+		t.Error("ForColdStart mutated the receiver's memories")
+	}
+
+	// Retrieval off: nothing selects bodies later, so keep them all.
+	off := SystemPrompt("base", l.ForColdStart(config.RetrievalConfig{Enabled: false}))
+	for _, want := range []string{"USER-BODY", "PROJECT-BODY"} {
+		if !strings.Contains(off, want) {
+			t.Errorf("retrieval-off cold start dropped %q", want)
+		}
+	}
+}

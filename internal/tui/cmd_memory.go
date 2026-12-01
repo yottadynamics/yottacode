@@ -579,7 +579,7 @@ func reloadMemoryNow(m Model, notice string) (Model, tea.Cmd) {
 		return m, nil
 	}
 	composed := composeSystemPrompt(m.baseSystemPrompt, m.providerProfile)
-	newSys := memory.SystemPrompt(composed, mem)
+	newSys := memory.SystemPrompt(composed, mem.ForColdStart(m.fileCfg.Retrieval))
 	// Hold histMu across the system-message rewrite: reloadMemoryNow can run
 	// (via /model, /memory) while a just-cancelled turn's agent goroutine is
 	// still appending to sess.Messages under the same lock. An append that

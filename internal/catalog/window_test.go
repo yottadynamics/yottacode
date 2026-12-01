@@ -89,6 +89,14 @@ func TestResolveWindowForProvider_SeparatesNamesakeModels(t *testing.T) {
 		t.Errorf("openai-auth/gpt-5.4-mini = %d, want 264000", got)
 	}
 
+	// gpt-6.x via the same backend must not fall to the 128k default
+	// (2026-12-01: fresh sessions showed 95K/128K for gpt-6.2-astra).
+	for _, id := range []string{"gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"} {
+		if got := ResolveWindowForProvider("openai-auth", id, 0, 128_000); got != 900_000 {
+			t.Errorf("openai-auth/%s = %d, want measured 900000", id, got)
+		}
+	}
+
 	// The same id behind its own provider keeps its own catalog number.
 	if m, ok := FindByProviderID("openai", "gpt-5.5"); ok && m.ContextWindow > 0 {
 		if got := ResolveWindowForProvider("openai", "gpt-5.5", 0, 999); got != m.ContextWindow {

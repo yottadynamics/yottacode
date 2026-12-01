@@ -1,6 +1,8 @@
 package tui
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -484,5 +486,35 @@ func TestContextPercentLabel_RoundsAndHandlesEdge(t *testing.T) {
 	// window shouldn't render as "110%".
 	if got := contextPercentLabel(150, 100); got != "100%" {
 		t.Errorf("150/100 = %q, want 100%% (capped)", got)
+	}
+}
+
+// TestContext_MemoryNotDoubleCountedInSystemPrompt: memory files ride
+// inside the composed system message, so the System prompt bucket must
+// exclude them or /context overstates usage by the memory size
+// (2026-12-01: 95K reported vs 85K on the status line, fresh session).
+func TestContext_MemoryNotDoubleCountedInSystemPrompt(t *testing.T) {
+	m := newTestModel(t)
+	t.Setenv("HOME", t.TempDir())
+	cwd := t.TempDir()
+	mem := strings.Repeat("project memory line\n", 400)
+	if err := os.MkdirAll(filepath.Join(cwd, ".yottacode"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cwd, ".yottacode", "YOTTACODE.md"), []byte(mem), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	m.cwd = cwd
+	m.sess.Messages = []adapter.Message{
+		{Role: adapter.RoleSystem, Content: strings.Repeat("base ", 800) + "\n\n" + mem},
+	}
+	sysMsgTok, _ := contextwindow.SplitMessages(m.sess.Messages)
+	report := ansi.Strip(renderContextReport(&m))
+	memTok := legendValue(t, report, "Memory files")
+	if memTok == "0" {
+		t.Fatalf("fixture memory not loaded:\n%s", report)
+	}
+	if got, ceiling := legendValue(t, report, "System prompt"), formatTokens(sysMsgTok); got == ceiling {
+		t.Errorf("System prompt bucket %s equals the full system message; memory (%s) was not carved out", got, memTok)
 	}
 }

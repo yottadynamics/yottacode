@@ -154,6 +154,13 @@ func renderContextReport(m *Model) string {
 		memTokens += f.tokens
 	}
 
+	// Memory files are composed INTO the system message (memory.Compose),
+	// so SplitMessages already counted them under sysTok. Carve them out
+	// into their own bucket; otherwise they're counted twice and /context
+	// overstates usage by exactly the memory size (95K here vs the
+	// status line's 85K on a fresh session).
+	sysTok = max(sysTok-memTokens, 0)
+
 	// Skills get their own bucket, carved OUT of System tools rather than
 	// added on top. An enabled skill's in-window cost — its name+description
 	// metadata line — rides inside the Skill tool's schema description,

@@ -377,14 +377,17 @@ func (b *Builder) Build(ctx context.Context, spec SessionSpec) (*Runtime, error)
 	rt.RawSystemPrompt = baseSys
 	composedBase := appendSkillsSection(composeSystemPrompt(baseSys, ad.Profile()), skillsRes.Skills)
 	rt.BaseSystemPrompt = composedBase
+	// Bodies are re-selected per turn (see Loaded.ForColdStart); rt.Mem
+	// keeps the full set for that selection.
+	coldMem := mem.ForColdStart(fileCfg.Retrieval)
 	if fresh {
 		sess.Messages = append(sess.Messages, adapter.Message{
 			Role:           adapter.RoleSystem,
-			Content:        memory.SystemPrompt(composedBase, mem),
+			Content:        memory.SystemPrompt(composedBase, coldMem),
 			CacheHeadBytes: len(composedBase),
 		})
 	} else {
-		RecomposeSystemPrompt(sess, memory.SystemPrompt(composedBase, mem), len(composedBase))
+		RecomposeSystemPrompt(sess, memory.SystemPrompt(composedBase, coldMem), len(composedBase))
 	}
 
 	perms, err := permissions.Load(cwd)

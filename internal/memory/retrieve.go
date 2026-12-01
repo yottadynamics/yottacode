@@ -378,6 +378,24 @@ func entryCosine(queryVec []float32, vecPath, currentModel string) float64 {
 	return cosine
 }
 
+// ForColdStart returns l prepared for a system message composed BEFORE
+// any user query exists (session open, resume, /skills toggle, /memory
+// reload). With retrieval enabled, per-entry bodies are selected against
+// the turn's query and the prompt is rebuilt at turn start (TUI, ACP,
+// oneshot), so injecting every body here only inflates the pre-turn
+// window figures — 60K tokens on a store of ~185 memories, versus ~19K
+// once a turn selects its top-K. USER.md, YOTTACODE.md and both MEMORY.md
+// indexes stay in full. With retrieval disabled nothing is ever selected,
+// so every body is kept (the legacy always-inject behavior).
+func (l Loaded) ForColdStart(cfg config.RetrievalConfig) Loaded {
+	if !cfg.Enabled {
+		return l
+	}
+	l.UserMemories = nil
+	l.ProjectMemories = nil
+	return l
+}
+
 // SystemPromptFor is the per-turn variant of SystemPrompt: USER.md
 // and YOTTACODE.md inject in full as before, both MEMORY.md indexes
 // inject in full (they're the table of contents), and per-entry
