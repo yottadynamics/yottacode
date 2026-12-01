@@ -107,11 +107,13 @@ var (
 	modelsDevMu       syncutil.Mutex
 	modelsDevCache    modelsDevCatalog
 	modelsDevCacheAt  time.Time
-	modelsDevTriedNet bool // avoid hammering the network within one process when it's down
+	modelsDevTriedNet bool // avoid duplicate explicit refresh attempts within one process
 )
 
-// loadModelsDev returns the catalog by resolution tier: in-memory cache →
-// fresh disk cache → network fetch → stale disk cache → embedded snapshot.
+// loadModelsDev returns the deterministic local catalog by resolution tier:
+// in-memory cache → fresh disk cache → stale disk cache → embedded snapshot.
+// Network refreshes are explicit through WarmModelsDev or RefreshModelsDev so
+// ordinary lookups, tests, and startup behavior never depend on connectivity.
 // The embedded snapshot is the offline-first floor, so this never returns
 // nil unless the committed snapshot is somehow empty/corrupt.
 func loadModelsDev() modelsDevCatalog {
@@ -133,24 +135,14 @@ func loadModelsDev() modelsDevCatalog {
 		return modelsDevCache
 	}
 
-	// Network fetch (once per process if it keeps failing).
-	if !modelsDevTriedNet {
-		modelsDevTriedNet = true
-		if cat, err := fetchModelsDevNet(); err == nil && len(cat) > 0 {
-			modelsDevCache, modelsDevCacheAt = cat, time.Now()
-			writeModelsDevDisk(diskCacheEnvelope{FetchedAt: modelsDevCacheAt, Catalog: cat})
-			return modelsDevCache
-		}
-	}
-
-	// Network failed/skipped → fall back to a stale disk cache if any.
+	// No fresh cache: prefer any stale disk snapshot over the embedded floor.
 	if modelsDevCache == nil {
 		if env, ok := readModelsDevDisk(); ok {
 			modelsDevCache, modelsDevCacheAt = env.Catalog, time.Now()
 		}
 	} else {
-		// Expired in memory, disk stale, network skipped: keep serving what we
-		// have and re-check after another mem TTL instead of on every call.
+		// Expired in memory with no newer disk snapshot: keep serving the
+		// current catalog and re-check after another memory TTL.
 		modelsDevCacheAt = time.Now()
 	}
 
@@ -262,11 +254,37 @@ func writeModelsDevDisk(env diskCacheEnvelope) {
 	}
 }
 
-// WarmModelsDev triggers a TTL-gated load of the models.dev catalog — a
-// no-op when the in-memory or on-disk cache is still fresh. Call it in the
-// background at startup so the first real window lookup never waits on the
-// ~2MB fetch, and so a stale local copy is refreshed once a day.
-func WarmModelsDev() { _ = loadModelsDev() }
+// WarmModelsDev refreshes the models.dev catalog in the background when no
+// fresh in-memory or disk snapshot is available. Callers use this at startup;
+// ordinary catalog lookups remain deterministic and never block on network I/O.
+func WarmModelsDev() {
+	modelsDevMu.Lock()
+	if modelsDevCache != nil && time.Since(modelsDevCacheAt) < modelsDevMemTTL {
+		modelsDevMu.Unlock()
+		return
+	}
+	if env, ok := readModelsDevDisk(); ok && time.Since(env.FetchedAt) < modelsDevDiskTTL {
+		modelsDevCache, modelsDevCacheAt = env.Catalog, time.Now()
+		modelsDevMu.Unlock()
+		return
+	}
+	if modelsDevTriedNet {
+		modelsDevMu.Unlock()
+		return
+	}
+	modelsDevTriedNet = true
+	modelsDevMu.Unlock()
+
+	cat, err := fetchModelsDevNet()
+	if err != nil || len(cat) == 0 {
+		return
+	}
+	now := time.Now()
+	modelsDevMu.Lock()
+	modelsDevCache, modelsDevCacheAt = cat, now
+	modelsDevMu.Unlock()
+	writeModelsDevDisk(diskCacheEnvelope{FetchedAt: now, Catalog: cat})
+}
 
 // RefreshModelsDev forces a network re-fetch of the models.dev catalog,
 // updating the in-memory and on-disk caches regardless of TTL. Returns the
@@ -316,7 +334,23 @@ func ModelsDevLimitsByProvider(providerID, model string) (contextWindow, maxOutp
 	if !ok {
 		return 0, 0
 	}
-	return modelLimitsFrom(prov, model)
+	contextWindow, maxOutput = modelLimitsFrom(prov, model)
+	if contextWindow > 0 || maxOutput > 0 {
+		return contextWindow, maxOutput
+	}
+	// Provider catalogs sometimes qualify an ID with its publisher while
+	// callers use the bare form (or vice versa). Match those aliases before
+	// treating the deployment limits as unknown.
+	for _, variant := range lookupIDVariants(model) {
+		want := strings.TrimPrefix(strings.ToLower(variant), "google/")
+		for id, entry := range prov.Models {
+			if strings.TrimPrefix(strings.ToLower(id), "google/") == want &&
+				(entry.Limit.Context > 0 || entry.Limit.Output > 0) {
+				return entry.Limit.Context, entry.Limit.Output
+			}
+		}
+	}
+	return 0, 0
 }
 
 // ModelsDevPricing resolves public list pricing for a model. It first matches

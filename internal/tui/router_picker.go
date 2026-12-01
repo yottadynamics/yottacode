@@ -26,10 +26,10 @@ type routerModelEntry struct {
 // The implementer slot has a primary row in the first picker pass; longer
 // failover chains remain editable in config.toml.
 const (
-	rowRouting = iota
-	rowSmartPrimary
+	rowSmartPrimary = iota
 	rowFastPrimary
 	rowSmartFallback
+	rowRouting
 	routerMenuRows
 )
 
@@ -112,10 +112,15 @@ func routerPickerModels(cfg config.Config) []routerModelEntry {
 	}
 	for i := range cfg.Providers {
 		p := &cfg.Providers[i]
+		// Get is the canonical runtime catalog API for openai-auth; for
+		// other curated kinds use Curated so picker entries match the
+		// catalog used by the provider/model surfaces.
+		models := catalog.Get(p.Kind)
 		if catalog.IsCurated(*p) {
-			for _, mdl := range catalog.Get(p.Kind) {
-				add(p.Name, mdl.ID)
-			}
+			models = catalog.Curated(p.Kind)
+		}
+		for _, mdl := range models {
+			add(p.Name, mdl.ID)
 		}
 		for _, mm := range p.Models {
 			add(p.Name, mm.Name)
@@ -166,7 +171,7 @@ func (m Model) updateRouterPicker(msg tea.KeyPressMsg) (Model, tea.Cmd) {
 		}
 		return m, nil
 	case tea.KeyBackspace, tea.KeyDelete:
-		return m.clearFallbackRow()
+		return m.clearRouterRow()
 	case tea.KeyEnter:
 		return m.activateRouterMenuRow()
 	default:
@@ -181,25 +186,41 @@ func (m Model) updateRouterPicker(msg tea.KeyPressMsg) (Model, tea.Cmd) {
 					p.cursor--
 				}
 			case 'd':
-				return m.clearFallbackRow()
+				return m.clearRouterRow()
 			}
 		}
 		return m, nil
 	}
 }
 
-// clearFallbackRow drops the fallback(s) of the slot under the cursor when
-// it's a fallback row (a no-op elsewhere), leaving just the primary.
-func (m Model) clearFallbackRow() (Model, tea.Cmd) {
+// clearRouterRow clears the selected model or fallback. Clearing a primary
+// while routing is active also disables routing, because an enabled router
+// requires both role primaries; the remaining selections are preserved.
+func (m Model) clearRouterRow() (Model, tea.Cmd) {
 	p := m.routerPicker
 	var slot string
+	primary := false
 	switch p.cursor {
+	case rowSmartPrimary:
+		slot, primary = "smart", true
+	case rowFastPrimary:
+		slot, primary = "fast", true
 	case rowSmartFallback:
 		slot = "smart"
 	default:
 		return m, nil
 	}
 	chain := p.chain(slot)
+	if primary {
+		if len(chain) == 0 {
+			return m, nil
+		}
+		if routerModeOrOff(m.routerMode) != config.RouterModeOff {
+			m, _ = commitRouterMode(m, config.RouterModeOff)
+		}
+		p.mode = config.RouterModeOff
+		return commitRouterChain(m, slot, nil)
+	}
 	if len(chain) <= 1 {
 		return m, nil // no fallback to clear
 	}
@@ -218,13 +239,13 @@ func (m Model) activateRouterMenuRow() (Model, tea.Cmd) {
 			p.note = ""
 			return commitRouterMode(m, config.RouterModeOff)
 		}
-		// Do not enter an enabled or pending state until both role models
-		// exist. The user can select them from the rows below first.
+		// Enter a pending state immediately so users can configure the two
+		// roles without first understanding a hidden prerequisite.
+		p.mode = config.RouterModeAuto
 		if chainPrimary(p.fastChain) == "" || chainPrimary(p.smartChain) == "" {
-			p.note = "select an advisor and an implementer model below before enabling"
+			p.note = "choose an advisor and implementer model below; routing enables when both are set"
 			return m, nil
 		}
-		p.mode = config.RouterModeAuto
 		p.note = ""
 		return commitRouterMode(m, config.RouterModeAuto)
 
@@ -374,21 +395,11 @@ func (p *routerPickerState) clampWindow() {
 
 // commitRouterMode persists [router].mode and applies it live. Shared by
 // the /router on|off shortcuts and the picker's Routing toggle. Disabling
-// advisor routing also removes the configured role pair so the next enable
-// starts from an explicit model selection instead of stale configuration.
+// routing preserves the selected role pair so users can pause routing without
+// losing their configuration.
 func commitRouterMode(m Model, mode string) (Model, tea.Cmd) {
 	cfg := loadConfigForCommand(m)
 	cfg.Router.Mode = mode
-	if mode == config.RouterModeOff {
-		cfg.Router.AdvisorModel = ""
-		cfg.Router.ImplementerModel = ""
-		cfg.Router.AdvisorModels = nil
-		cfg.Router.ImplementerModels = nil
-		cfg.Router.SmartModel = ""
-		cfg.Router.FastModel = ""
-		cfg.Router.SmartModels = nil
-		cfg.Router.FastModels = nil
-	}
 	if err := config.Validate(cfg); err != nil {
 		m.appendLine(styleError.Render(SysMsg(SysFailure, "advisor", "validation", err.Error())))
 		return m, nil
@@ -398,6 +409,14 @@ func commitRouterMode(m Model, mode string) (Model, tea.Cmd) {
 		return m, nil
 	}
 	m.fileCfg = cfg
+	if mode == config.RouterModeAuto && m.router == nil {
+		ra, err := cli.BuildRouterAdapters(cfg, m.opts)
+		if err != nil && ra == nil {
+			m.appendLine(styleError.Render(SysMsg(SysFailure, "advisor", "rebuild adapters", err.Error())))
+			return m, nil
+		}
+		m.router = ra
+	}
 	if mode == config.RouterModeAuto {
 		applyRoutingOn(&m)
 		implementer, advisor := "", ""
@@ -408,7 +427,7 @@ func commitRouterMode(m Model, mode string) (Model, tea.Cmd) {
 	} else {
 		applyRoutingOff(&m)
 		m.router = nil
-		m.appendLine(styleAuto.Render(SysMsg(SysState, "advisor", "disabled", "subagents and summarization use active model", "pair cleared", "persisted")))
+		m.appendLine(styleAuto.Render(SysMsg(SysState, "advisor", "disabled", "subagents and summarization use active model", "models retained", "persisted")))
 	}
 	return m, nil
 }
@@ -434,6 +453,24 @@ func commitRouterChain(m Model, slot string, chain []string) (Model, tea.Cmd) {
 		return m, nil
 	}
 	m.fileCfg = cfg
+	if m.routerPicker != nil {
+		// A model selection is a config edit, not an adapter health check.
+		// In particular, openai-auth may be selectable while its runtime
+		// session is unavailable or expired. Keep the selection visible and
+		// persisted; adapter construction belongs to enabling routing.
+		m.routerPicker.setChain(slot, chain)
+	}
+	if m.routerPickerOpen && m.routerPicker != nil &&
+		m.routerPicker.mode == config.RouterModeAuto {
+		// While routing is already active, refresh the live adapters now;
+		// otherwise config.toml and the picker would show the new model while
+		// subagents and summarization continued using the stale pair.
+		if routerModeOrOff(m.routerMode) == config.RouterModeAuto {
+			refreshRouterAdapters(&m)
+			return m, nil
+		}
+		return m.completePendingEnable()
+	}
 	// BuildRouterAdapters returns (nil, nil) when the OTHER slot isn't
 	// configured yet (not an error — the picker lets you set one slot at
 	// a time), (ra, err) both non-nil for a partial resolution (one
@@ -452,9 +489,6 @@ func commitRouterChain(m Model, slot string, chain []string) (Model, tea.Cmd) {
 	m.router = ra
 	if routerModeOrOff(m.routerMode) == config.RouterModeAuto {
 		applyRoutingOn(&m)
-	}
-	if m.routerPicker != nil {
-		m.routerPicker.setChain(slot, chain)
 	}
 	return m.completePendingEnable()
 }
@@ -706,10 +740,10 @@ func renderRouterPicker(p *routerPickerState, width int, hits ...*pickerHits) st
 		routingValue = "on — set advisor & implementer below"
 	}
 	rows := []struct{ label, value string }{
-		{"Routing", routingValue},
 		{"Advisor model", orNotSet(chainPrimary(p.smartChain))},
 		{"Implementer", orNotSet(chainPrimary(p.fastChain))},
 		{"Fallback", fallbackValue(p.smartChain)},
+		{"Routing", routingValue},
 	}
 	valueBudget := width - 14 - 4 // marker(2) + label(14) + gap(2)
 	for i, r := range rows {
@@ -729,7 +763,7 @@ func renderRouterPicker(p *routerPickerState, width int, hits ...*pickerHits) st
 	}
 	b.WriteByte('\n')
 	b.WriteString(styleEmpty.Render(wrapPlain(
-		"↵ set a model (or toggle Routing) · d clears a fallback · persists to config.toml", width)))
+		"↵ set a model (or toggle Routing) · d clears the selected model · persists to config.toml", width)))
 	if p.note != "" {
 		b.WriteString("\n")
 		b.WriteString(styleEmpty.Render(wrapPlain(p.note, width)))
