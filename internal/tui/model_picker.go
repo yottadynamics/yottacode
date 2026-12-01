@@ -9,6 +9,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/yottadynamics/yottacode/internal/adapter"
 	"github.com/yottadynamics/yottacode/internal/catalog"
@@ -78,7 +79,7 @@ type modelPickerState struct {
 // terminal height; returns at least 5 so a tiny terminal still has
 // a usable list.
 func modelPickerVisibleRows(termHeight int) int {
-	const chrome = 10 // title + blanks + slot row + footer + box + status
+	const chrome = 15 // title + blanks + slot row + footer + box + status
 	rows := termHeight - chrome
 	if rows < 5 {
 		return 5
@@ -533,13 +534,12 @@ func (p *modelPickerState) currentModel() string {
 // within a fixed window with "▲ N more" / "▼ N more" hints at the
 // boundaries.
 func renderModelPicker(p *modelPickerState, width int) string {
-	_ = width // reserved for future per-row truncation; the inline
-	// overlay no longer needs it for centering.
+	width = max(1, width)
 	var b strings.Builder
 	b.WriteString(renderMenuHeader("Model",
 		"Switching models mid-session resets the provider's prompt cache — the next turn reprocesses full history."))
 	if len(p.allProviders) > 1 {
-		b.WriteString(renderProviderTabStrip(p, 0))
+		b.WriteString(renderProviderTabStrip(p, width))
 		b.WriteString("\n")
 	} else if len(p.allProviders) == 1 {
 		// Single-provider open: no strip needed, but show which
@@ -550,6 +550,8 @@ func renderModelPicker(p *modelPickerState, width int) string {
 	}
 	b.WriteString("\n")
 
+	header := b.String()
+	b.Reset()
 	switch {
 	case !p.loaded:
 		b.WriteString(styleEmpty.Render("loading model list…"))
@@ -630,14 +632,15 @@ func renderModelPicker(p *modelPickerState, width int) string {
 		}
 	}
 
-	b.WriteString("\n")
-	footer := "↵ save · ↑↓ navigate · PgUp/PgDn jump · home/end · esc cancel"
-	b.WriteString(styleFooter.Render(footer))
-
-	// Deliberately borderless/uncentered: popupBox (popup.go) supplies
-	// the single rounded border and composePopup does the centering, so
-	// adding either here would read as "modal floating on a modal".
-	return strings.TrimRight(b.String(), "\n")
+	// Reserve the list and advisory rows even while a provider is loading.
+	body := strings.TrimRight(b.String(), "\n")
+	body += strings.Repeat("\n", max(0, p.visibleRows+4-lipgloss.Height(body)))
+	footer := styleFooter.Render("↵ save · ↑↓ navigate · PgUp/PgDn jump · home/end · esc cancel")
+	lines := strings.Split(header+body+"\n\n"+footer, "\n")
+	for i, line := range lines {
+		lines[i] = ansi.Truncate(line, width, "…")
+	}
+	return lipgloss.NewStyle().Width(width).Render(strings.Join(lines, "\n"))
 }
 
 // renderProviderTabStrip draws the provider switcher as a tab bar:
@@ -647,23 +650,33 @@ func renderModelPicker(p *modelPickerState, width int) string {
 // miss — replaces the prose "Use ←/→ to switch provider" line that
 // users skipped right past. Indented two columns to align with the
 // rest of the picker chrome.
-func renderProviderTabStrip(p *modelPickerState, row int) string {
+func renderProviderTabStrip(p *modelPickerState, width int) string {
 	activeStyle := lipgloss.NewStyle().Foreground(colorAccent).Bold(true)
 	mutedStyle := lipgloss.NewStyle().Foreground(colorMuted)
 	tabs := make([]string, 0, len(p.allProviders))
-	col := 2 // leading "  "
 	for i, prov := range p.allProviders {
-		var seg string
 		if i == p.providerIdx {
-			seg = activeStyle.Render("[ " + prov.Name + " ]")
+			tabs = append(tabs, activeStyle.Render("[ "+prov.Name+" ]"))
 		} else {
-			seg = mutedStyle.Render(prov.Name)
+			tabs = append(tabs, mutedStyle.Render(prov.Name))
 		}
-		col += lipgloss.Width(seg) + 3 // "   " separator between tabs
-		tabs = append(tabs, seg)
 	}
-	hint := mutedStyle.Render(fmt.Sprintf("←/→ switch (%d/%d)", p.providerIdx+1, len(p.allProviders)))
-	return "  " + strings.Join(tabs, "   ") + "    " + hint
+	hint := "    " + mutedStyle.Render(fmt.Sprintf("←/→ switch (%d/%d)", p.providerIdx+1, len(tabs)))
+	strip := "  " + strings.Join(tabs, "   ") + hint
+	if lipgloss.Width(strip) <= width {
+		return strip
+	}
+	// Preview the right-arrow destination only if both names and the hint fit.
+	next := (p.providerIdx + 1) % len(tabs)
+	preview := "  " + tabs[p.providerIdx] + mutedStyle.Render(" → ") + tabs[next] + hint
+	if lipgloss.Width(preview) <= width {
+		return preview
+	}
+	budget := width - lipgloss.Width(hint) - 2
+	if budget < 6 {
+		return ansi.Truncate(tabs[p.providerIdx], width, "…")
+	}
+	return "  " + activeStyle.Render("[ "+ansi.Truncate(p.allProviders[p.providerIdx].Name, budget-4, "…")+" ]") + hint
 }
 
 // renderPickerRow draws one model entry through the shared

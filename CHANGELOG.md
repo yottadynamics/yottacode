@@ -10,6 +10,8 @@ worktree-dispatcher-ga
 - Keep `dispatch` and `integrate` behind their experimental opt-in while integration serialization, dirty-state protection, and branch provenance validation harden the feature.
 ### Changed
 
+- `/model` keeps its popup size when switching providers. When provider tabs overflow, it shows the selected provider, its position, and the next provider if space permits. LSP sync notes in tool cards keep their text without the leading circle; completion checkmarks are unchanged.
+
 - TUI mouse input is now wheel-only: transcript, memory browse, and long ordinary approval previews remain scrollable while all controls stay keyboard-driven.
 
 ### Added

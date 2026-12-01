@@ -1225,3 +1225,11 @@ func TestRenderTodoCardFromTodos_ShowsSkippedItems(t *testing.T) {
 		t.Fatalf("todo card should surface abandoned-plan footer, got:\n%s", got)
 	}
 }
+
+// The LSP note loses its decorative circle, not the status check in the footer.
+func TestToolCardPlainLSPNote(t *testing.T) {
+	got := stripANSI(renderToolCard("edit_anchored", "", "{}", "edited file\n○ lsp · document synced", false, 100, "", 0))
+	if strings.Contains(got, "○ lsp") || !strings.Contains(got, "lsp · document synced") || !strings.Contains(got, "✓ done") {
+		t.Fatal(got)
+	}
+}
