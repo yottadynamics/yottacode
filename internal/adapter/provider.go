@@ -1,6 +1,9 @@
 package adapter
 
-import "strings"
+import (
+	"strconv"
+	"strings"
+)
 
 // Provider identifies the upstream model vendor or compatibility family that
 // yottacode believes it is talking to.
@@ -189,15 +192,47 @@ func resolveProvider(cfg Config) Provider {
 	}
 }
 
+// isReasoningModel reports whether an OpenAI model family uses the Responses
+// reasoning contract. Versioned GPT families are parsed instead of matched to
+// a fixed prefix so newly listed GPT-6, GPT-7, and later models are not
+// accidentally sent through the legacy Chat Completions path. GPT-4 and older
+// retain their existing behavior.
 func isReasoningModel(model string) bool {
+	lower := strings.ToLower(strings.TrimSpace(model))
 	switch {
-	case strings.HasPrefix(model, "o1"),
-		strings.HasPrefix(model, "o3"),
-		strings.HasPrefix(model, "o4"),
-		strings.HasPrefix(model, "gpt-5"):
+	case strings.HasPrefix(lower, "o1"),
+		strings.HasPrefix(lower, "o3"),
+		strings.HasPrefix(lower, "o4"):
 		return true
 	}
-	return false
+	major, ok := gptMajorVersion(lower)
+	return ok && major >= 5
+}
+
+// gptMajorVersion parses the numeric major from model IDs shaped like
+// gpt-<major>[.<minor>|-<variant>]. It deliberately has no upper bound: account
+// discovery and API probes decide whether a future model is actually usable.
+func gptMajorVersion(model string) (int, bool) {
+	const prefix = "gpt-"
+	if !strings.HasPrefix(model, prefix) {
+		return 0, false
+	}
+	rest := model[len(prefix):]
+	end := 0
+	for end < len(rest) && rest[end] >= '0' && rest[end] <= '9' {
+		end++
+	}
+	if end == 0 {
+		return 0, false
+	}
+	if end < len(rest) && rest[end] != '.' && rest[end] != '-' {
+		return 0, false
+	}
+	major, err := strconv.Atoi(rest[:end])
+	if err != nil {
+		return 0, false
+	}
+	return major, true
 }
 
 func enabledBuiltinTools(cfg Config, provider Provider) []BuiltinToolKind {

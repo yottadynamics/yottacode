@@ -80,6 +80,10 @@ the command prefix instead of executing it immediately.
 
 ## Refreshing The Embedded Model Catalog
 
+For the complete maintainer and account-specific workflow—including API-key
+providers, ChatGPT OAuth, GitHub Copilot, models.dev, live endpoints, and Vertex
+access scans—see [Refreshing model catalogs](model-catalog-refresh.md).
+
 The cloud provider model lists for Anthropic, OpenAI, Gemini, and xAI live
 in [`internal/catalog/catalog.gen.json`](../internal/catalog/catalog.gen.json),
 embedded into the binary at build time. When a provider ships new

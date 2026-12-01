@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -898,6 +899,34 @@ default_model = "nvidia/nemotron-3-super-120b-a12b"
 	p := cfg.FindProvider("nvidia-nim")
 	if p == nil || p.DefaultModel != "nvidia/nemotron-3-super-120b-a12b" {
 		t.Errorf("expected free-form default_model preserved; got %+v", p)
+	}
+}
+
+func TestLoad_AcceptsAccountDiscoveredDefaultOutsideStaleConfigCatalog(t *testing.T) {
+	for _, kind := range []string{"openai-auth", "copilot"} {
+		t.Run(kind, func(t *testing.T) {
+			src := fmt.Sprintf(`
+[active]
+provider = %q
+default_model = "newly-discovered-model"
+
+[[providers]]
+name = %q
+kind = %q
+base_url = "https://example.test"
+default_model = "old-model"
+
+  [[providers.models]]
+  name = "old-model"
+`, kind, kind, kind)
+			cfg, err := Load(writeFile(t, src))
+			if err != nil {
+				t.Fatalf("Load should trust the account auth cache over stale config models: %v", err)
+			}
+			if cfg.Active.DefaultModel != "newly-discovered-model" {
+				t.Fatalf("Active.DefaultModel = %q", cfg.Active.DefaultModel)
+			}
+		})
 	}
 }
 

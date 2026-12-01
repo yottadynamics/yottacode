@@ -112,8 +112,9 @@ func copilotCachedModels() []Model {
 // call. The signature is the same in both cases so callers don't
 // branch.
 //
-// Models the user declared under [[providers.models]] are merged in
-// either way, and stand in for the list when a live fetch fails: plenty
+// Account-discovered kinds use only their auth cache. For other kinds,
+// models declared under [[providers.models]] are merged in and stand in
+// for the list when a live fetch fails: plenty
 // of real OpenAI-compatible endpoints implement chat/completions and no
 // /models route at all (Vertex's Gemini shim 404s on it), and a user who
 // hand-listed their models has already told us what the endpoint serves.
@@ -130,6 +131,9 @@ func copilotCachedModels() []Model {
 // infallible. An empty catalog (initial state, before the maintainer
 // runs the refresh command) returns an empty slice with no error.
 func List(ctx context.Context, p config.Provider, apiKey string) ([]Model, error) {
+	if IsAccountDiscoveredKind(p.Kind) {
+		return Curated(p.Kind), nil
+	}
 	declared := configuredModels(p)
 	if curatedKinds[p.Kind] {
 		return annotateVertexAccess(p, MergeModels(Curated(p.Kind), declared)), nil

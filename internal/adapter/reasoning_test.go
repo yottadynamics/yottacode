@@ -66,6 +66,8 @@ func TestResponsesReasoningEffort(t *testing.T) {
 	}{
 		// OpenAI reasoning models use the effort enum directly.
 		{"high", "gpt-5", ProviderOpenAI, shared.ReasoningEffortHigh, true},
+		{"high", "gpt-6.2-terra", ProviderOpenAI, shared.ReasoningEffortHigh, true},
+		{"medium", "GPT-12-codex", ProviderOpenAIAuth, shared.ReasoningEffortMedium, true},
 		{"medium", "o3", ProviderOpenAI, shared.ReasoningEffortMedium, true},
 		// OpenAI non-reasoning model → no effort.
 		{"high", "gpt-4o", ProviderOpenAI, "", false},
@@ -93,6 +95,7 @@ func TestEffortInapplicableReason(t *testing.T) {
 	}{
 		{"no effort set is never a warning", Config{Model: "gpt-4o"}, ProviderOpenAI, ""},
 		{"openai reasoning model applies", Config{Model: "gpt-5", ReasoningEffort: "high"}, ProviderOpenAI, ""},
+		{"future GPT family applies", Config{Model: "gpt-6.2-terra", ReasoningEffort: "high"}, ProviderOpenAI, ""},
 		{"openai non-reasoning model", Config{Model: "gpt-4o", ReasoningEffort: "high"}, ProviderOpenAI, "isn't a reasoning model"},
 		{"codex applies", Config{Model: "gpt-5-codex", ReasoningEffort: "low"}, ProviderOpenAIAuth, ""},
 		{"xai mini applies", Config{Model: "grok-3-mini", ReasoningEffort: "high"}, ProviderXAI, ""},
@@ -112,6 +115,32 @@ func TestEffortInapplicableReason(t *testing.T) {
 			t.Errorf("%s: reason = %q, want empty (effort applies)", c.name, got)
 		case c.wantHas != "" && !strings.Contains(got, c.wantHas):
 			t.Errorf("%s: reason = %q, want substring %q", c.name, got, c.wantHas)
+		}
+	}
+}
+
+func TestGPTMajorVersion(t *testing.T) {
+	cases := []struct {
+		model          string
+		major          int
+		parsed         bool
+		reasoningModel bool
+	}{
+		{"gpt-5", 5, true, true},
+		{"gpt-6.2-terra", 6, true, true},
+		{"GPT-12-codex", 12, true, true},
+		{"gpt-4o", 0, false, false},
+		{"chatgpt-6", 0, false, false},
+		{"gpt-six", 0, false, false},
+		{"gpt-6beta", 0, false, false},
+		{"", 0, false, false},
+	}
+	for _, c := range cases {
+		gotMajor, gotParsed := gptMajorVersion(strings.ToLower(c.model))
+		gotReasoning := isReasoningModel(c.model)
+		if gotMajor != c.major || gotParsed != c.parsed || gotReasoning != c.reasoningModel {
+			t.Errorf("GPT parse %q = (%d, %v, reasoning=%v), want (%d, %v, reasoning=%v)",
+				c.model, gotMajor, gotParsed, gotReasoning, c.major, c.parsed, c.reasoningModel)
 		}
 	}
 }

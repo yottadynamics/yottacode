@@ -86,6 +86,13 @@ func modelShortcutSwitch(m Model, newTag string) (Model, tea.Cmd) {
 		break
 	}
 
+	// An unrecognized shortcut is only free-form on non-account providers.
+	if switchedProfile == "" && catalog.IsAccountDiscoveredKind(newProvider) {
+		if err := catalog.ValidateAccountModel(newProvider, newTag); err != nil {
+			m.appendLine(styleError.Render(statusLine("model", err.Error())))
+			return m, nil
+		}
+	}
 	m.apiKey = newAPIKey
 	m.baseURL = newBaseURL
 	m.opts.Headers = newHeaders
@@ -139,7 +146,8 @@ func warnIfCacheReset(m *Model, previousModel, newModel string) {
 	m.appendLine(styleMeta.Render("  (mid-session model switch — provider prompt cache resets; next turn reprocesses full history uncached)"))
 }
 
-// providerOwnsModel reports whether p's model surface contains tag.
+// providerOwnsModel reports whether p offers tag. For OAuth kinds only
+// selectable entries in the current account cache count.
 // Sources searched, in order: (1) the curated catalog for curated
 // kinds (anthropic/openai/gemini/xai — embedded, plus the local
 // models.dev snapshot for Gemini), (2) p.Models from config.toml
@@ -148,6 +156,9 @@ func warnIfCacheReset(m *Model, previousModel, newModel string) {
 // to "switch model on current provider," matching pre-catalog
 // muscle memory.
 func providerOwnsModel(p *config.Provider, tag string) bool {
+	if catalog.IsAccountDiscoveredKind(p.Kind) {
+		return catalog.ValidateAccountModel(p.Kind, tag) == nil
+	}
 	if catalog.IsCurated(*p) {
 		for _, m := range catalog.Curated(p.Kind) {
 			if m.ID == tag {
