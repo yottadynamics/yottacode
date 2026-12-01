@@ -67,6 +67,21 @@ func renderToolCard(toolName, preview, argsJSON, output string, errored bool, te
 		width = cardMinUsefulCols
 	}
 
+	// Only mutation cards generate these advisory lines. Keep their text,
+	// without changing the underlying tool result or other status glyphs.
+	switch toolName {
+	case "edit_anchored", "edit_file", "write_file", "apply_hashline", "git", "rollback", "git_create_branch":
+		if strings.Contains(output, "○ lsp ·") {
+			lines := strings.Split(output, "\n")
+			for i, line := range lines {
+				switch line {
+				case "○ lsp · document synced", "○ lsp · servers invalidated":
+					lines[i] = strings.TrimPrefix(line, "○ ")
+				}
+			}
+			output = strings.Join(lines, "\n")
+		}
+	}
 	g := gutterFor(errored)
 	// PR mutations return a machine-oriented envelope whose Markdown body is
 	// useful to the model but too noisy for transcript scrollback. Keep the

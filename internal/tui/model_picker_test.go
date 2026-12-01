@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 
 	"github.com/yottadynamics/yottacode/internal/adapter"
 	"github.com/yottadynamics/yottacode/internal/catalog"
@@ -1020,5 +1021,49 @@ func TestModelPicker_PickerListResultsAreDisplayed(t *testing.T) {
 	}
 	if m.modelPicker.entries[0].ID != "first" || m.modelPicker.entries[1].ID != "second" {
 		t.Errorf("entries out of order: %+v", m.modelPicker.entries)
+	}
+}
+
+// A compact strip previews the right-arrow destination without taking space
+// from the current provider or switch hint on narrow terminals.
+func TestModelPickerNextProviderPreview(t *testing.T) {
+	p := modelPickerState{}
+	for i := range 12 {
+		p.allProviders = append(p.allProviders, config.Provider{Name: fmt.Sprintf("p%d", i+1)})
+	}
+	for _, tc := range []struct {
+		index, width int
+		want         string
+	}{
+		{7, 48, "[ p8 ] → p9    ←/→ switch (8/12)"},
+		{11, 48, "[ p12 ] → p1    ←/→ switch (12/12)"},
+		{7, 30, "[ p8 ]    ←/→ switch (8/12)"},
+	} {
+		p.providerIdx = tc.index
+		got := strings.TrimSpace(stripANSI(renderProviderTabStrip(&p, tc.width)))
+		if got != tc.want {
+			t.Errorf("index %d width %d: got %q, want %q", tc.index, tc.width, got, tc.want)
+		}
+	}
+}
+
+// Switching to a provider late in an overflowing strip must not move the frame.
+func TestModelPickerStableFrame(t *testing.T) {
+	p := modelPickerState{visibleRows: 5}
+	for i := range 18 {
+		p.allProviders = append(p.allProviders, config.Provider{Name: fmt.Sprintf("provider-%d", i)})
+	}
+	for _, w := range []int{45, 100} {
+		p.loaded = false
+		p.providerIdx = 0
+		initial := renderModelPicker(&p, w)
+		p.providerIdx = 17
+		p.loaded = true
+		p.entries = make([]catalog.Model, 12)
+		p.windowTop = 2
+		got := renderModelPicker(&p, w)
+		if lipgloss.Width(got) != w || lipgloss.Height(got) != lipgloss.Height(initial) || !strings.Contains(stripANSI(got), "[ provider-17 ]") {
+			t.Fatalf("unstable frame or missing active tab at %d:\n%s", w, got)
+		}
 	}
 }
