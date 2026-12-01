@@ -87,10 +87,10 @@ func TestRenderApprovalModal_BracketsFirstNoInlinePermissionsDetail(t *testing.T
 	m.approvalDerivedRule = "Bash(echo *)"
 
 	got := stripANSI(renderApprovalModal(m))
-	if !strings.Contains(got, "[Y] allow once") || !strings.Contains(got, "[N] reject") {
+	if !strings.Contains(got, "[Y] Run once") || !strings.Contains(got, "[N] Reject once") {
 		t.Errorf("hotkeys should clearly describe the primary decision: %q", got)
 	}
-	if !strings.Contains(got, "[A] always") {
+	if !strings.Contains(got, "[A] Always allow in project") {
 		t.Errorf("always-allow action missing: %q", got)
 	}
 	if strings.Contains(got, "permissions.local.json") {
@@ -234,7 +234,7 @@ func TestRenderApprovalModal_VeryShortHeightKeepsDecisionVisible(t *testing.T) {
 		if lines := strings.Count(got, "\n") + 1; lines > height {
 			t.Fatalf("height %d rendered %d rows", height, lines)
 		}
-		if height <= 4 && !strings.Contains(got, "allow once") {
+		if height <= 4 && !strings.Contains(got, "Run once") {
 			t.Fatalf("height %d should retain the compact action labels: %q", height, got)
 		}
 	}
@@ -368,8 +368,8 @@ func TestRenderApprovalModal_TabIndentedContentAlignsRightBorder(t *testing.T) {
 	}
 }
 
-// The [D] never/block hint appears whenever a deny rule is derivable —
-// including for dangerous/compound commands where [A] always is
+// The [D] Always deny in project/block hint appears whenever a deny rule is derivable —
+// including for dangerous/compound commands where [A] Always allow in project is
 // suppressed. Mirrors the [A]-hint test above.
 func TestRenderApprovalModal_ShowsNeverHint(t *testing.T) {
 	m := newTestModel(t)
@@ -384,10 +384,10 @@ func TestRenderApprovalModal_ShowsNeverHint(t *testing.T) {
 	m.approvalDerivedDenyRule = "Bash(curl *)"
 
 	got := stripANSI(renderApprovalModal(m))
-	if !strings.Contains(got, "[D] never") {
+	if !strings.Contains(got, "[D] Always deny in project") {
 		t.Errorf("never/block hint missing: %q", got)
 	}
-	if strings.Contains(got, "[A] always") {
+	if strings.Contains(got, "[A] Always allow in project") {
 		t.Errorf("allow-always should be suppressed for this compound command: %q", got)
 	}
 }
@@ -428,7 +428,7 @@ func TestRenderApprovalModal_MultiRuleRowsDoNotOverflow(t *testing.T) {
 				t.Errorf("width %d: rule %q appears whole %d times, want exactly 1 shared rule summary", width, rule, n)
 			}
 		}
-		if !strings.Contains(plain, "session") || !strings.Contains(plain, "always") {
+		if !strings.Contains(plain, "session") || !strings.Contains(plain, "Always allow in project") {
 			t.Errorf("width %d: scope actions should remain visible: %q", width, plain)
 		}
 	}

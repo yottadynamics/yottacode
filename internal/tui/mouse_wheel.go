@@ -3,6 +3,7 @@ package tui
 import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 )
 
 const popupMouseWheelLines = 3
@@ -10,30 +11,39 @@ const popupMouseWheelLines = 3
 // handlePopupWheel scrolls the long ordinary approval preview without changing
 // the pending keyboard-only decision.
 func (m Model) handlePopupWheel(msg tea.MouseWheelMsg) (Model, bool) {
-	if !m.awaitingApproval || m.approvalTool == "exit_plan_mode" || m.approvalTool == "enter_plan_mode" {
+	if !m.ordinaryApproval() {
 		return m, false
 	}
 	if msg.Button != tea.MouseWheelUp && msg.Button != tea.MouseWheelDown {
 		return m, false
 	}
-	box := renderApprovalModal(m)
-	ox, oy := m.popupOrigin(box)
-	if msg.X < ox || msg.X >= ox+lipgloss.Width(box) || msg.Y < oy || msg.Y >= oy+lipgloss.Height(box) {
+	lay := m.approvalLayout()
+	width, height := lay.innerW+4, lay.rows // labeled box includes four border/padding cells
+	if lay.fallback {
+		width, height = 0, len(lay.decision)
+		for _, row := range lay.decision {
+			width = max(width, ansi.StringWidth(row))
+		}
+	}
+	ox, oy := m.centeredPopupOrigin(width, height)
+	if msg.X < ox || msg.X >= ox+width || msg.Y < oy || msg.Y >= oy+height {
 		return m, false
 	}
 	delta := popupMouseWheelLines
 	if msg.Button == tea.MouseWheelUp {
 		delta = -delta
 	}
-	m.approvalScrollOffset = max(0, min(m.approvalScrollOffset+delta, m.approvalMaxScrollOffset()))
+	m.approvalScrollOffset = max(0, min(m.approvalScrollOffset+delta, lay.maxScrollOffset()))
 	return m, true
 }
 
 // handleMouseWheel keeps the three intentional wheel surfaces small and
 // explicit: approval previews, memory browsing, and the transcript viewport.
 func (m Model) handleMouseWheel(msg tea.MouseWheelMsg) (Model, tea.Cmd) {
-	if next, handled := m.handlePopupWheel(msg); handled {
-		return next, nil
+	var handled bool
+	m, handled = m.handlePopupWheel(msg)
+	if handled {
+		return m, nil
 	}
 	if m.memoryPickerOpen && m.memoryPicker != nil && m.memoryPicker.mode == memoryBrowseMode {
 		if msg.Button != tea.MouseWheelUp && msg.Button != tea.MouseWheelDown {

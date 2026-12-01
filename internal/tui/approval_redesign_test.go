@@ -9,6 +9,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 
 	"github.com/yottadynamics/yottacode/internal/agent"
+	"github.com/yottadynamics/yottacode/internal/tui/themes"
 )
 
 func newApprovalTestModel(t *testing.T, width, height int, command string) Model {
@@ -55,28 +56,12 @@ func TestApprovalModal_RightBorderAlignedAtWidths(t *testing.T) {
 	}
 }
 
-func TestApprovalModal_DecisionBlockRows(t *testing.T) {
+func TestApprovalModal_OmitsEmptyRulesBlock(t *testing.T) {
 	m := newApprovalTestModel(t, 100, 40, "go test ./...")
-	oneTime := approvalDecisionLines(m, 96, approvalChoices(m.approvalAllowAlwaysOK, m.approvalDenyAlwaysOK))
-	if len(oneTime) != 1 {
-		t.Fatalf("no persistent choices should leave one decision row, got %d: %q", len(oneTime), oneTime)
-	}
-	m.approvalAllowAlwaysOK = true
-	m.approvalDerivedRule = "Bash(go *)"
-	m.approvalDenyAlwaysOK = true
-	m.approvalDerivedDenyRule = "Bash(go *)"
-	rows := approvalDecisionLines(m, 96, approvalChoices(m.approvalAllowAlwaysOK, m.approvalDenyAlwaysOK))
-	if len(rows) != 2 {
-		t.Fatalf("one-time + persistent rows expected, got %d: %q", len(rows), rows)
-	}
-	second := ansi.Strip(rows[1])
-	for _, want := range []string{"[S] session", "[A] always", "[D] never", "allow/deny rule: Bash(go\u00a0*)"} {
-		if !strings.Contains(second, want) {
-			t.Errorf("persistent row missing %q: %q", want, second)
-		}
-	}
-	if got := approvalDecisionLines(m, 96, approvalChoices(false, false)); len(got) != 1 {
-		t.Errorf("one-time-only mode should drop the persistent row, got %d rows", len(got))
+	m.approvalDerivedRule = "Bash(go *)" // a stale or gated rule is not visible
+	rows := strings.Split(stripANSI(renderApprovalModal(m)), "\n")
+	if len(rows) != 6 || strings.Contains(strings.Join(rows, "\n"), "Rules") {
+		t.Fatalf("expected borders, command, separator and two one-time choices, got %q", rows)
 	}
 }
 
@@ -133,9 +118,9 @@ func TestApprovalModal_ShortCallHasNoBlankPadding(t *testing.T) {
 	m.approvalAllowAlwaysOK = true
 	m.approvalDerivedRule = "Bash(go *)"
 	lines := strings.Split(ansi.Strip(renderApprovalModal(m)), "\n")
-	// top border, command, blank separator, two decision rows, bottom border.
-	if len(lines) != 6 {
-		t.Fatalf("short card should be 6 rows, got %d:\n%s", len(lines), strings.Join(lines, "\n"))
+	// Top border, command, two rule rows, separator, four actions, one persistence gap, bottom border.
+	if len(lines) != 11 {
+		t.Fatalf("short card should be 11 rows, got %d:\n%s", len(lines), strings.Join(lines, "\n"))
 	}
 }
 
@@ -270,14 +255,14 @@ func TestApprovalModal_CompactChoicesAndResize(t *testing.T) {
 				t.Fatalf("wide card did not highlight %q:\n%s", tc.key, got)
 			}
 
-			m, _ = applyMsg(m, tea.WindowSizeMsg{Width: 80, Height: 5})
+			m, _ = applyMsg(m, tea.WindowSizeMsg{Width: 80, Height: 6})
 			if m.approvalCursor != 0 {
 				t.Fatal("shrink did not clear the hidden selection")
 			}
 			view := m.View().Content
 			assertApprovalBounds(t, m, view)
 			plain := stripANSI(view)
-			if !strings.Contains(plain, "[Y] allow once") || !strings.Contains(plain, "[N] reject") || strings.Contains(plain, "["+strings.ToUpper(tc.key)+"]") {
+			if !strings.Contains(plain, "[Y] Run once") || !strings.Contains(plain, "[N] Reject once") || strings.Contains(plain, "["+strings.ToUpper(tc.key)+"]") {
 				t.Fatalf("compact card shows the wrong actions:\n%s", plain)
 			}
 			for _, key := range []tea.KeyPressMsg{{Code: tea.KeyEnter}, {Text: tc.key}, {Text: strings.ToUpper(tc.key)}} {
@@ -287,14 +272,14 @@ func TestApprovalModal_CompactChoicesAndResize(t *testing.T) {
 				}
 			}
 			m, _ = applyMsg(m, tea.KeyPressMsg{Code: tea.KeyLeft})
-			if !strings.Contains(stripANSI(m.View().Content), "❯ [N] reject") {
+			if !strings.Contains(stripANSI(m.View().Content), "❯ [N] Reject once") {
 				t.Fatal("compact navigation did not wrap to visible reject")
 			}
 			m, _ = applyMsg(m, tea.KeyPressMsg{Code: tea.KeyRight})
-			if !strings.Contains(stripANSI(m.View().Content), "❯ [Y] allow once") {
+			if !strings.Contains(stripANSI(m.View().Content), "❯ [Y] Run once") {
 				t.Fatal("compact navigation did not wrap to visible allow once")
 			}
-			m, _ = applyMsg(m, tea.WindowSizeMsg{Width: 7, Height: 5})
+			m, _ = applyMsg(m, tea.WindowSizeMsg{Width: 7, Height: 6})
 			m, _ = applyMsg(m, tea.KeyPressMsg{Code: tea.KeyLeft})
 			m, _ = applyMsg(m, tea.KeyPressMsg{Code: tea.KeyEnter})
 			if m.approvalCursor != 0 || len(m.decisions) != 0 {
@@ -325,7 +310,7 @@ func TestApprovalModal_CompoundShowsActualAllowAndDenyRules(t *testing.T) {
 		ToolName: "run_bash", ArgsJSON: `{"command":"echo hi | head -1"}`,
 	}})
 	plain := strings.ReplaceAll(stripANSI(renderApprovalModal(m)), "\u00a0", " ")
-	for _, want := range []string{"allow rules: Bash(echo *), Bash(head *)", "deny rule: Bash(echo *)"} {
+	for _, want := range []string{"[S] [A]   Bash(echo *), Bash(head *)", "[D]   Bash(echo *)"} {
 		if !strings.Contains(plain, want) {
 			t.Fatalf("missing %q:\n%s", want, plain)
 		}
@@ -454,12 +439,12 @@ func TestApprovalModal_ScrollRevealsAllSensitiveStores(t *testing.T) {
 }
 
 func TestApprovalModal_CompactEnterConfirmsVisibleChoice(t *testing.T) {
-	m := newApprovalTestModel(t, 80, 5, "echo hi")
+	m := newApprovalTestModel(t, 80, 6, "echo hi")
 	m.approvalAllowAlwaysOK = true
 	m.approvalDerivedRule = "Bash(echo *)"
 	m.decisions = make(chan agent.Decision, 1)
 	m, _ = applyMsg(m, tea.KeyPressMsg{Code: tea.KeyUp})
-	if got := stripANSI(m.View().Content); !strings.Contains(got, "❯ [N] reject") {
+	if got := stripANSI(m.View().Content); !strings.Contains(got, "❯ [N] Reject once") {
 		t.Fatalf("Up on a non-scrolling compact preview should select reject:\n%s", got)
 	}
 	m, _ = applyMsg(m, tea.KeyPressMsg{Code: tea.KeyEnter})
@@ -487,4 +472,218 @@ func TestApprovalModal_ResizeClampsPreviewOffset(t *testing.T) {
 	if m.approvalScrollOffset != 0 {
 		t.Fatal("a stale scroll offset returned after growing")
 	}
+}
+
+// Include both very short and fully wrapped rows, enough to scroll across a
+// change in the number of digits in the footer's position indicator.
+func longApprovalEvent(n int) agentEventMsg {
+	return agentEventMsg{ev: agent.ApprovalNeeded{
+		ToolName: "run_bash",
+		ArgsJSON: fmt.Sprintf(`{"command":%q}`, "echo start\n"+
+			strings.Repeat("echo "+strings.Repeat("x", 100)+"\necho short\n", n/2)+"echo end"),
+	}}
+}
+
+func TestApprovalModal_GeometryAtEveryOffset(t *testing.T) {
+	for _, width := range []int{24, 40, 80, 120} {
+		m := newTestModel(t)
+		m, _ = applyMsg(m, tea.WindowSizeMsg{Width: width, Height: 24})
+		m, _ = applyMsg(m, agentEventMsg{ev: agent.ApprovalNeeded{
+			ToolName: "run_bash", ArgsJSON: fmt.Sprintf(`{"command":%q}`,
+				"echo "+strings.Repeat("x", 100)+"\n"+strings.Repeat("echo short\n", 100)+"echo end"),
+		}})
+		box := renderApprovalModal(m)
+		x, y := m.popupOrigin(box)
+		w, h := ansi.StringWidth(strings.SplitN(box, "\n", 2)[0]), strings.Count(box, "\n")+1
+		last := m.approvalMaxScrollOffset()
+		if last < 10 {
+			t.Fatalf("width %d: fixture does not scroll far enough (%d)", width, last)
+		}
+		for offset := 0; offset <= last; offset++ {
+			box = renderApprovalModal(m)
+			ox, oy := m.popupOrigin(box)
+			if ox != x || oy != y || strings.Count(box, "\n")+1 != h {
+				t.Fatalf("width %d, offset %d: popup moved or changed height", width, offset)
+			}
+			for _, row := range strings.Split(box, "\n") {
+				if ansi.StringWidth(row) != w {
+					t.Fatalf("width %d, offset %d: popup changed width: %q", width, offset, row)
+				}
+			}
+			m, _ = applyMsg(m, tea.KeyPressMsg{Code: tea.KeyDown})
+		}
+		if m.approvalScrollOffset != last || !strings.Contains(stripANSI(renderApprovalModal(m)), "echo end") {
+			t.Fatalf("width %d: failed to reach final preview row", width)
+		}
+	}
+}
+
+func TestApprovalModal_CacheInvalidation(t *testing.T) {
+	m := newTestModel(t)
+	t.Cleanup(func() { ApplyTheme(themes.DefaultName) })
+	open := longApprovalEvent(30)
+	m, _ = applyMsg(m, open)
+	first := m.approvalWrapped
+	if first == nil || m.approvalControls == nil {
+		t.Fatal("opening a prompt did not prepare its caches")
+	}
+	m, _ = applyMsg(m, tea.KeyPressMsg{Code: tea.KeyEnd})
+	m, _ = applyMsg(m, tea.KeyPressMsg{Code: tea.KeyRight})
+	if m.approvalWrapped != first || m.approvalScrollOffset == 0 || m.approvalCursor == 0 {
+		t.Fatal("scroll/selection should reuse the wrapped preview")
+	}
+	controls := m.approvalControls
+	m, _ = applyMsg(m, tea.WindowSizeMsg{Width: 80, Height: 40})
+	if m.approvalWrapped != first || m.approvalControls == controls {
+		t.Fatal("height-only resize should recompute controls, not rewrap body")
+	}
+	m, _ = applyMsg(m, tea.WindowSizeMsg{Width: 40, Height: 40})
+	if m.approvalWrapped == first || m.approvalWrapped == nil || len(m.approvalWrapped.lines) <= len(first.lines) {
+		t.Fatal("a narrower width should rewrap into more rows")
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*Model)
+	}{
+		{"cwd", func(m *Model) { m.cwd = t.TempDir() }},
+		{"home", func(*Model) { t.Setenv("HOME", t.TempDir()) }},
+		{"theme", func(*Model) { ApplyTheme("gruvbox") }},
+		{"args", func(m *Model) { m.approvalArgs = `{"command":"rm stale"}` }},
+		{"tool", func(m *Model) { m.approvalTool = "custom" }},
+		{"preview", func(m *Model) { m.approvalPreview = "changed preview" }},
+	} {
+		old := m.approvalWrapped
+		tc.change(&m)
+		m, _ = applyMsg(m, tea.KeyPressMsg{Code: tea.KeyHome})
+		if m.approvalWrapped == old || m.approvalWrapped == nil {
+			t.Errorf("%s change reused stale preview", tc.name)
+		}
+	}
+	if got := stripANSI(renderApprovalModal(m)); !strings.Contains(got, "changed preview") || strings.Contains(got, "rm stale") {
+		t.Fatalf("render used stale content: %q", got)
+	}
+	m, _ = applyMsg(m, open)
+	m, _ = applyMsg(m, tea.KeyPressMsg{Code: tea.KeyEnd})
+	old := m.approvalWrapped
+	m, _ = applyMsg(m, open) // even an identical request resets the active approval
+	if m.approvalWrapped == old || m.approvalScrollOffset != 0 || m.approvalCursor != 0 {
+		t.Fatal("replacement request retained prior preview or navigation state")
+	}
+	m, _ = applyMsg(m, tea.WindowSizeMsg{Width: 80, Height: 3})
+	if m.approvalWrapped != nil || m.approvalScrollOffset != 0 {
+		t.Fatal("fallback should drop wrapped rows and reset scroll")
+	}
+	m, _ = applyMsg(m, tea.WindowSizeMsg{Width: 80, Height: 24})
+	m.clearPendingDecisionUI()
+	if m.approvalWrapped != nil || m.approvalControls != nil {
+		t.Fatal("clearing a decision retained cache state")
+	}
+}
+
+func TestApprovalModal_WheelBurstThenDecision(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		key  tea.KeyPressMsg
+		want agent.Decision
+	}{
+		{"hotkey", tea.KeyPressMsg{Text: "y"}, agent.AllowOnce},
+		{"selected", tea.KeyPressMsg{Code: tea.KeyEnter}, agent.Deny},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newTestModel(t)
+			installFakeTurn(t, &m)
+			m.decisions = make(chan agent.Decision, 1)
+			events := make(chan agent.Event, 64)
+			m.eventsCh, m.turnErrCh = events, make(chan error, 1)
+			for range cap(events) {
+				events <- agent.IterationStart{Number: 1}
+			}
+			m, cmd := applyMsg(m, longApprovalEvent(250))
+			if cmd != nil {
+				t.Fatal("opening approval should park the event pump")
+			}
+			m, _ = applyMsg(m, tea.KeyPressMsg{Code: tea.KeyRight})
+			m, _ = applyMsg(m, tea.KeyPressMsg{Code: tea.KeyRight}) // select [N]
+			box := renderApprovalModal(m)
+			x, y := m.popupOrigin(box)
+			wheel := tea.MouseWheelMsg{X: x, Y: y, Button: tea.MouseWheelDown}
+			outside := wheel
+			outside.X--
+			m, _ = applyMsg(m, outside)
+			if m.approvalScrollOffset != 0 {
+				t.Fatal("wheel outside popup scrolled its preview")
+			}
+			cache := m.approvalWrapped
+			for range 500 {
+				m, cmd = applyMsg(m, wheel)
+				if cmd != nil || m.approvalWrapped != cache || m.approvalCursor != 2 || len(m.decisions) != 0 {
+					t.Fatal("wheel rebuilt preview, changed decision, or scheduled work")
+				}
+			}
+			last := m.approvalMaxScrollOffset()
+			if last == 0 || m.approvalScrollOffset != last || len(events) != cap(events) {
+				t.Fatal("wheel should clamp at the end without draining or growing the bounded event queue")
+			}
+			wheel.Button = tea.MouseWheelUp
+			m, _ = applyMsg(m, wheel)
+			if m.approvalScrollOffset != last-popupMouseWheelLines {
+				t.Fatal("wheel did not move back from the end")
+			}
+
+			m, cmd = applyMsg(m, tc.key)
+			if m.awaitingApproval || m.approvalWrapped != nil || m.approvalControls != nil || cmd == nil {
+				t.Fatal("decision did not dismiss the approval, drop caches and resume events")
+			}
+			select {
+			case got := <-m.decisions:
+				if got != tc.want {
+					t.Fatalf("sent %v, want %v", got, tc.want)
+				}
+			default:
+				t.Fatal("no decision sent")
+			}
+			if _, ok := cmd().(agentEventMsg); !ok || len(events) != cap(events)-1 {
+				t.Fatal("decision should schedule exactly one event read")
+			}
+			m, _ = applyMsg(m, wheel)
+			m, _ = applyMsg(m, tc.key)
+			if len(m.decisions) != 0 {
+				t.Fatal("wheel or repeated key emitted a second decision")
+			}
+		})
+	}
+}
+
+func BenchmarkApprovalLongPreview(b *testing.B) {
+	m := newTestModel(b)
+	m, _ = applyMsg(m, tea.WindowSizeMsg{Width: 100, Height: 32})
+	m.decisions = make(chan agent.Decision, 1)
+	m, _ = applyMsg(m, longApprovalEvent(1000))
+	m, _ = applyMsg(m, tea.KeyPressMsg{Code: tea.KeyEnd})
+	box := renderApprovalModal(m)
+	x, y := m.popupOrigin(box)
+	wheel := tea.MouseWheelMsg{X: x + 2, Y: y + 2, Button: tea.MouseWheelUp}
+	key := tea.KeyPressMsg{Code: tea.KeyPgUp}
+	yes := tea.KeyPressMsg{Text: "y"}
+	b.Run("wheel", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			_, _ = applyMsg(m, wheel)
+		}
+	})
+	b.Run("wheel+key+render", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			next, _ := applyMsg(m, wheel)
+			next, _ = applyMsg(next, key)
+			_ = renderApprovalModal(next)
+		}
+	})
+	b.Run("decide-at-end", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			_, _ = applyMsg(m, yes)
+			<-m.decisions
+		}
+	})
 }

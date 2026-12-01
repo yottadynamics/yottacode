@@ -96,6 +96,12 @@ func renderLabeledBoxFooter(leftLabel, rightLabel, footer string, bodyLines []st
 		innerW = capW
 	}
 
+	return renderLabeledBoxAtWidth(leftLabel, rightLabel, footer, bodyLines, innerW, borderColor)
+}
+
+// renderLabeledBoxAtWidth frames rows at an exact inner width, even when the
+// current window onto a scrollable body contains only short lines.
+func renderLabeledBoxAtWidth(leftLabel, rightLabel, footer string, bodyLines []string, innerW int, borderColor compat.AdaptiveColor) string {
 	// Leave a divider between the labels. The primary title takes priority
 	// when both labels won't fit; a cramped footer is clipped separately.
 	leftLabel = ansi.Truncate(leftLabel, innerW-1, "…")

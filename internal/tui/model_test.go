@@ -24,7 +24,7 @@ import (
 // newTestModel returns a Model with stubbed wiring suitable for unit tests
 // that exercise UI mechanics (key handling, rendering, state transitions).
 // The adapter is nil — startTurn must not be triggered in these tests.
-func newTestModel(t *testing.T) Model {
+func newTestModel(t testing.TB) Model {
 	t.Helper()
 	t.Setenv("HOME", t.TempDir())
 	sess, err := session.New("test-model", "/cwd")
@@ -1425,7 +1425,7 @@ func TestModel_ApprovalNeededShowsModalAndBlocksInput(t *testing.T) {
 		t.Errorf("approval header should show the tool name: %q", v)
 	}
 	// Brackets-first hotkey style.
-	if !strings.Contains(v, "[Y] allow once") || !strings.Contains(v, "[N] reject") {
+	if !strings.Contains(v, "[Y] Run once") || !strings.Contains(v, "[N] Reject once") {
 		t.Errorf("approval modal should expose [Y]/[N] hotkeys: %q", v)
 	}
 }

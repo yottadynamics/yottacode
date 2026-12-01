@@ -3,6 +3,7 @@ package tui
 import (
 	"encoding/json"
 	"fmt"
+	"os"
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
@@ -13,23 +14,6 @@ import (
 	"github.com/yottadynamics/yottacode/internal/agent"
 )
 
-// renderApprovalModal lays out the approval prompt: the title and tool name sit
-// in the border, the command being approved is the only bright thing in the
-// body, and bracketed hotkeys also respond to ←/→ with a `❯` highlight
-// (Enter confirms it when there is no draft).
-//
-//	┌─ Approval needed ─────────────────────────── run_bash ─┐
-//	│   $ rg -n 'foo' internal | head -80                    │
-//	│                                                        │
-//	│   [Y] allow once   [N] reject                          │
-//	│   [S] session   [A] always   [D] never                 │
-//	└─────────────────────────────────── 1-12 of 64 · ↑/↓ ───┘
-//
-// The border is the theme brand colour, or red when a shell segment is
-// destructive. A scroll position, when the preview overflows, rides in the
-// bottom border. The detail about `permissions.local.json` stays out of the
-// prompt: after the user picks `[A]` we emit a toast
-// (`✓ Added Bash(go *) to permissions.local.json`) into scrollback.
 const (
 	approvalModalMinInnerWidth = 64
 	// Keep approval decisions compact on wide terminals. The preview can scroll
@@ -43,19 +27,25 @@ func renderApprovalModal(m Model) string {
 	if lay.fallback {
 		return strings.Join(lay.decision, "\n")
 	}
-	previewLines, hint := windowApprovalPreviewLines(lay.preview, lay.budget, m.approvalScrollOffset)
-
-	bodyLines := append([]string{}, previewLines...)
+	previewLines, hint := windowApprovalPreviewLines(lay.preview.lines, lay.budget, m.approvalScrollOffset)
+	bodyLines := append(make([]string, 0, lay.rows-2), previewLines...)
+	bodyLines = append(bodyLines, lay.rules...)
+	border := lay.preview.border
 	if !lay.compact {
-		// One blank row separates the preview from the decision keys.
-		bodyLines = append(bodyLines, "")
+		separator := ""
+		if m.approvalTool == "run_bash" {
+			separator = lipgloss.NewStyle().Foreground(border).Render(strings.Repeat("─", lay.innerW))
+		}
+		bodyLines = append(bodyLines, separator)
 	}
-	bodyLines = append(bodyLines, lay.decision...)
+	decision := lay.decision
+	if lay.selected(m.approvalCursor) != "" {
+		// Selection changes styling and the reserved two-cell marker, never
+		// row count or width. Cached rows always have no selection.
+		decision = approvalDecisionLines(m, lay.capW, lay.choices)
+	}
+	bodyLines = append(bodyLines, decision...)
 
-	// The title lives in the border (name left, tool right) so the body is only
-	// what is being approved and how to answer. Border colour follows the worst
-	// risk: the theme brand colour normally, red for a destructive command.
-	border := approvalBorderColor(m)
 	left := " " + lipgloss.NewStyle().Foreground(border).Bold(true).Render("Approval needed") + " "
 	right := ""
 	if m.approvalTool != "" {
@@ -63,13 +53,13 @@ func renderApprovalModal(m Model) string {
 	}
 	footer := ""
 	if hint != "" {
-		if lay.capW > 0 && ansi.StringWidth(hint)+2 > lay.capW {
+		if ansi.StringWidth(hint)+2 > lay.innerW {
 			hint, _, _ = strings.Cut(hint, " · ")
 			hint = "↕ " + hint
 		}
 		footer = " " + styleHint.Render(hint) + " "
 	}
-	return renderLabeledBoxFooter(left, right, footer, bodyLines, lay.capW, border)
+	return renderLabeledBoxAtWidth(left, right, footer, bodyLines, lay.innerW, border)
 }
 
 // approvalBorderColor picks the card colour: red when any shell segment is
@@ -95,6 +85,7 @@ type approvalDecisionLayout struct {
 	capW     int
 	choices  []approvalChoice
 	decision []string
+	rules    []string
 	compact  bool
 	fallback bool
 }
@@ -103,26 +94,65 @@ func (m Model) ordinaryApproval() bool {
 	return m.awaitingApproval && m.approvalTool != "enter_plan_mode" && m.approvalTool != "exit_plan_mode"
 }
 
-// approvalDecisions is the single source of truth for the visible choices.
-// Keep the full prompt only if the decisions (including their exact rules),
-// borders, separator, and at least one preview line fit.
+// Decision layout is independent of the command preview. Even a cold hotkey
+// never parses or wraps the command just to find out which choices fit.
+type approvalControlsKey struct {
+	width, height              int
+	bash, allow, deny          bool
+	allowRule, denyRule, theme string
+}
+
+type approvalControlsCache struct {
+	key    approvalControlsKey
+	layout approvalDecisionLayout
+}
+
+func (m Model) approvalControlsKey() approvalControlsKey {
+	return approvalControlsKey{m.width, m.height, m.approvalTool == "run_bash",
+		m.approvalAllowAlwaysOK, m.approvalDenyAlwaysOK,
+		m.approvalDerivedRule, m.approvalDerivedDenyRule, ActiveTheme()}
+}
+
 func (m Model) approvalDecisions() approvalDecisionLayout {
-	capW := capApprovalBoxWidth(m.width)
-	const minDecisionWidth = 16 // width of the longest choice, including its marker
-	if (m.width > 0 && capW < minDecisionWidth) || (m.height > 0 && m.height <= 4) {
+	key := m.approvalControlsKey()
+	if cache := m.approvalControls; cache != nil && cache.key == key {
+		return cache.layout
+	}
+	return m.buildApprovalDecisions(key)
+}
+
+// Keep the full prompt only when its rules, choices, borders, separator and
+// at least one preview row fit. Otherwise only the one-time keys are active.
+func (m Model) buildApprovalDecisions(key approvalControlsKey) approvalDecisionLayout {
+	capW := capApprovalBoxWidth(key.width)
+	minW := 16
+	if key.bash {
+		minW = labeledBoxIndentW + len("[N] Reject once")
+	}
+	if (key.width > 0 && capW < minW) || (key.height > 0 && key.height <= 4) {
 		return m.approvalFallback()
 	}
-	choices := approvalChoices(m.approvalAllowAlwaysOK, m.approvalDenyAlwaysOK)
+	m.approvalCursor = 0
+	choices := approvalChoices(key.allow, key.deny)
 	decision := approvalDecisionLines(m, capW, choices)
-	compact := m.height > 0 && m.height < 4+len(decision)
+	var rules []string
+	tooNarrow := false
+	if key.bash {
+		rules = bashApprovalRules(key, capW)
+		for _, row := range decision {
+			tooNarrow = tooNarrow || capW > 0 && ansi.StringWidth(row) > capW
+		}
+	}
+	compact := tooNarrow || key.height > 0 && key.height < 4+len(rules)+len(decision)
 	if compact {
 		choices = choices[:2]
+		rules = nil
 		decision = approvalDecisionLines(m, capW, choices)
-		if m.height < 3+len(decision) {
+		if key.height > 0 && key.height < 3+len(decision) {
 			return m.approvalFallback()
 		}
 	}
-	return approvalDecisionLayout{capW: capW, choices: choices, decision: decision, compact: compact}
+	return approvalDecisionLayout{capW: capW, choices: choices, decision: decision, rules: rules, compact: compact}
 }
 
 // At tiny sizes use only the one-time hotkeys. Show complete tokens, never
@@ -131,7 +161,9 @@ func (m Model) approvalFallback() approvalDecisionLayout {
 	choices := approvalChoices(false, false)
 	lay := approvalDecisionLayout{choices: choices, fallback: true}
 	switch {
-	case m.width <= 0 || m.width >= 26:
+	case m.approvalTool == "run_bash" && (m.width <= 0 || m.width >= 29):
+		lay.decision = []string{styleApprovalHotkey.Render("[Y]") + " Run once  " + styleApprovalHotkey.Render("[N]") + " Reject once"}
+	case m.approvalTool != "run_bash" && (m.width <= 0 || m.width >= 26):
 		lay.decision = []string{styleApprovalHotkey.Render("[Y]") + " allow once  " + styleApprovalHotkey.Render("[N]") + " reject"}
 	case m.width >= 7:
 		lay.decision = []string{styleApprovalHotkey.Render("[Y] [N]")}
@@ -166,27 +198,74 @@ func (lay approvalDecisionLayout) hasKey(key string) bool {
 	return false
 }
 
-// approvalLayoutInfo adds the scrollable preview and its visible row budget.
-type approvalLayoutInfo struct {
-	approvalDecisionLayout
-	preview []string
-	budget  int
+type approvalPreviewKey struct {
+	tool, args, preview, cwd, home, theme string
+	capW                                  int
 }
 
-func (m Model) approvalLayout() approvalLayoutInfo {
-	lay := approvalLayoutInfo{approvalDecisionLayout: m.approvalDecisions()}
+// Only one wrapped preview is retained per active approval. Both caches are
+// immutable after publication: Bubble Tea copies Model by value, and a scroll
+// update must not mutate the lines shared by a previous model or View.
+type approvalPreviewCache struct {
+	key      approvalPreviewKey
+	lines    []string
+	border   compat.AdaptiveColor
+	maxWidth int // only needed before a terminal width is known
+}
+
+type approvalLayoutInfo struct {
+	approvalDecisionLayout
+	preview              *approvalPreviewCache
+	budget, innerW, rows int
+}
+
+func (m *Model) approvalLayout() approvalLayoutInfo {
+	key := m.approvalControlsKey()
+	if m.approvalControls == nil || m.approvalControls.key != key {
+		m.approvalControls = &approvalControlsCache{key, m.buildApprovalDecisions(key)}
+	}
+	lay := approvalLayoutInfo{approvalDecisionLayout: m.approvalControls.layout}
 	if lay.fallback {
+		m.approvalWrapped = nil
 		return lay
 	}
-	// Expand tabs so terminal tab stops can't push out the right border.
-	body := collapseApprovalBlankLines(strings.ReplaceAll(approvalBodyFor(m), "\t", "    "))
-	lay.preview = approvalPreviewLinesFor(m.approvalTool, body, lay.capW)
-	if target := approvalModalTargetInnerWidth(lay.capW); len(lay.preview) > 0 && ansi.StringWidth(lay.preview[0]) < target {
-		lay.preview[0] += strings.Repeat(" ", target-ansi.StringWidth(lay.preview[0]))
+	home, _ := os.UserHomeDir()
+	previewKey := approvalPreviewKey{m.approvalTool, m.approvalArgs, m.approvalPreview, m.cwd, home, key.theme, lay.capW}
+	if m.approvalWrapped == nil || m.approvalWrapped.key != previewKey {
+		// Expand tabs so terminal tab stops can't push out the right border.
+		body := collapseApprovalBlankLines(strings.ReplaceAll(approvalBodyFor(*m), "\t", "    "))
+		preview := &approvalPreviewCache{
+			key: previewKey, lines: approvalPreviewLinesFor(m.approvalTool, body, lay.capW), border: approvalBorderColor(*m),
+		}
+		if lay.capW <= 0 {
+			for _, line := range preview.lines {
+				preview.maxWidth = max(preview.maxWidth, ansi.StringWidth(line))
+			}
+		}
+		m.approvalWrapped = preview
 	}
-	lay.budget = approvalPreviewBudget(m.height, len(lay.decision))
+	lay.preview = m.approvalWrapped
+	lay.budget = approvalPreviewBudget(m.height, len(lay.rules)+len(lay.decision))
+	lay.rows = 3 + len(lay.rules) + len(lay.decision)
 	if lay.compact {
 		lay.budget = m.height - 2 - len(lay.decision)
+		lay.rows-- // no separator
+	}
+	visible := len(lay.preview.lines)
+	if lay.budget > 0 {
+		visible = min(visible, lay.budget)
+	}
+	lay.rows += visible
+	// The same geometry drives the frame and hit-testing. In particular no
+	// visible preview row, cursor marker or scroll hint can resize the box.
+	lay.innerW = lay.capW
+	if lay.innerW == 0 {
+		lay.innerW = max(approvalModalMinInnerWidth, lay.preview.maxWidth, ansi.StringWidth(m.approvalTool)+22)
+		for _, group := range [][]string{lay.rules, lay.decision} {
+			for _, row := range group {
+				lay.innerW = max(lay.innerW, ansi.StringWidth(row))
+			}
+		}
 	}
 	return lay
 }
@@ -352,26 +431,73 @@ func approvalChoices(allowAlways, denyAlways bool) []approvalChoice {
 	return choices
 }
 
-// approvalDecisionLines flows complete action tokens, then shows exactly
-// which rule applies to each policy. Identical allow/deny patterns share a
-// label; different patterns never share a label.
+// bashApprovalRules maps each scope to its actual derived rule, even if
+// the allow and deny happen to match. Pack on rule boundaries when possible.
+func bashApprovalRules(key approvalControlsKey, capW int) []string {
+	var rows []string
+	for _, item := range []struct {
+		keys, rule string
+		available  bool
+	}{
+		{"[S] [A]   ", key.allowRule, key.allow},
+		{"[D]   ", key.denyRule, key.deny},
+	} {
+		if !item.available || item.rule == "" {
+			continue
+		}
+		if rows == nil {
+			rows = append(rows, labeledBoxIndent+styleApprovalChoiceDim.Render("Rules"))
+		}
+		// Escape before measuring: the style renderer expands raw tabs after wrapping.
+		rule := strings.NewReplacer(`\`, `\\`, "\t", `\t`).Replace(item.rule)
+		lines := []string{rule}
+		if capW > 0 {
+			lines = packApprovalRules(rule, capW-labeledBoxIndentW-len(item.keys))
+		}
+		prefix := item.keys
+		for _, line := range lines {
+			rows = append(rows, labeledBoxIndent+styleApprovalChoiceDim.Render(prefix+line))
+			prefix = strings.Repeat(" ", len(item.keys))
+		}
+	}
+	return rows
+}
+
 func approvalDecisionLines(m Model, capW int, choices []approvalChoice) []string {
 	cursorStyle := lipgloss.NewStyle().Foreground(colorSuccess).Bold(true)
-	render := func(i int, c approvalChoice) string {
-		marker, label := "  ", styleApprovalChoice.Render(c.label)
+	render := func(i int, c approvalChoice, label string) string {
+		marker := labeledBoxIndent
 		if m.approvalCursor == i+1 {
-			marker, label = cursorStyle.Render("❯ "), cursorStyle.Render(c.label)
+			marker, label = cursorStyle.Render("❯ "), cursorStyle.Render(label)
+		} else {
+			label = styleApprovalChoice.Render(label)
 		}
 		return marker + styleApprovalHotkey.Render("["+strings.ToUpper(c.key)+"]") + " " + label
 	}
+	if m.approvalTool == "run_bash" {
+		labels := map[string]string{
+			"y": "Run once", "n": "Reject once", "s": "Allow this session",
+			"a": "Always allow in project", "d": "Always deny in project",
+		}
+		var lines []string
+		for i, c := range choices {
+			// Separate the first on-disk rule from one-time and session decisions.
+			if (c.key == "a" || c.key == "d") && i > 0 && choices[i-1].key != "a" {
+				lines = append(lines, "")
+			}
+			lines = append(lines, render(i, c, labels[c.key]))
+		}
+		return lines
+	}
 
+	// Non-shell cards retain their existing compact controls and rule labels.
 	var groups [2][]string
 	for i, c := range choices {
 		g := 0
 		if c.persists {
 			g = 1
 		}
-		groups[g] = append(groups[g], render(i, c))
+		groups[g] = append(groups[g], render(i, c, c.label))
 	}
 
 	// Each item carries a 2-column marker slot, which doubles as the row's left
@@ -506,13 +632,13 @@ func capApprovalBoxWidth(termWidth int) int {
 	return min(capW, approvalModalMaxInnerWidth)
 }
 
-func approvalPreviewBudget(termHeight, decisionLineCount int) int {
+func approvalPreviewBudget(termHeight, controlRows int) int {
 	if termHeight <= 0 {
 		return 0
 	}
-	// Two border rows, the blank separator, the decision rows, and two rows of
+	// Two border rows, the separator, the rules and decision rows, and two rows of
 	// breathing room so the transcript stays visible behind the card.
-	budget := termHeight - 2 - 1 - decisionLineCount - 2
+	budget := termHeight - 2 - 1 - controlRows - 2
 	// A long script or diff never takes more than ~60% of the terminal; the
 	// rest scrolls inside the card.
 	budget = min(budget, max(termHeight*6/10, 5))
@@ -534,10 +660,10 @@ func windowApprovalPreviewLines(lines []string, budget, offset int) ([]string, s
 }
 
 func (lay approvalLayoutInfo) maxScrollOffset() int {
-	if lay.budget <= 0 {
+	if lay.preview == nil || lay.budget <= 0 {
 		return 0
 	}
-	return max(len(lay.preview)-lay.budget, 0)
+	return max(len(lay.preview.lines)-lay.budget, 0)
 }
 
 func (m Model) approvalMaxScrollOffset() int {

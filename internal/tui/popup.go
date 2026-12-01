@@ -44,9 +44,12 @@ func renderPopupBox(body string, width ...int) string {
 }
 
 // popupOrigin returns the screen coordinates where composePopup places box.
-// Wheel-only approval scrolling reuses this geometry to identify the card.
+// Wheel hit-testing can use the same centering with known dimensions.
 func (m Model) popupOrigin(box string) (x, y int) {
-	bw, bh := lipgloss.Width(box), lipgloss.Height(box)
+	return m.centeredPopupOrigin(lipgloss.Size(box))
+}
+
+func (m Model) centeredPopupOrigin(bw, bh int) (x, y int) {
 	return max((m.width-bw)/2, 0), max((m.height-bh)/2, 0)
 }
 

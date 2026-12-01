@@ -802,6 +802,8 @@ type Model struct {
 	approvalTool     string
 	approvalPreview  string
 	approvalArgs     string
+	approvalWrapped  *approvalPreviewCache
+	approvalControls *approvalControlsCache
 
 	approvalScrollOffset int
 	// approvalCursor is the arrow-key selection in the decision block, 1-based
@@ -1404,6 +1406,8 @@ func (m *Model) clearPendingDecisionUI() {
 	m.approvalTool = ""
 	m.approvalPreview = ""
 	m.approvalArgs = ""
+	m.approvalWrapped = nil
+	m.approvalControls = nil
 	m.approvalScrollOffset = 0
 	m.approvalCursor = 0
 	m.approvalAllowAlwaysOK = false
@@ -1882,8 +1886,10 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		// Ordinary approval detail gets first claim on its scrolling keys.
 		if m.ordinaryApproval() {
-			if scrolled, ok := m.updateApprovalScroll(msg); ok {
-				return scrolled, nil
+			var scrolled bool
+			m, scrolled = m.updateApprovalScroll(msg)
+			if scrolled {
+				return m, nil
 			}
 		}
 		// Transcript scrolling. Alt-screen mode owns
@@ -1895,7 +1901,8 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// no real benefit, since PgUp/PgDn is already the idiomatic
 		// scrollback gesture. Skipped while the dock has focus so its own
 		// up/down/enter navigation isn't shadowed.
-		if !m.dockFocused {
+		if !m.dockFocused && (msg.Code == tea.KeyPgUp || msg.Code == tea.KeyPgDown ||
+			msg.Mod == tea.ModCtrl && (msg.Code == tea.KeyHome || msg.Code == tea.KeyEnd)) {
 			// Re-measure before moving: footer height can change between
 			// ticks (streaming rows, banners, dock), and PageUp/PageDown need
 			// current viewport dimensions because alt-screen has no native
@@ -6263,6 +6270,8 @@ func (m Model) handleAgentEvent(ev agent.Event) (tea.Model, tea.Cmd) {
 		m.approvalTool = e.ToolName
 		m.approvalPreview = e.Preview
 		m.approvalArgs = e.ArgsJSON
+		m.approvalWrapped = nil
+		m.approvalControls = nil
 		m.approvalScrollOffset = 0
 		m.approvalCursor = 0
 		// Pre-derive the "always allow" pattern so the modal can show
@@ -6287,6 +6296,9 @@ func (m Model) handleAgentEvent(ev agent.Event) (tea.Model, tea.Cmd) {
 		} else {
 			m.approvalDenyAlwaysOK = false
 			m.approvalDerivedDenyRule = ""
+		}
+		if m.ordinaryApproval() {
+			m.approvalLayout() // prepare the first frame and subsequent scroll updates
 		}
 		// Don't queue another waitForEvent until the user answers; the
 		// approval keypress handler issues it.
