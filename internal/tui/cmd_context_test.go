@@ -1,6 +1,9 @@
 package tui
 
 import (
+	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -12,6 +15,7 @@ import (
 	"github.com/yottadynamics/yottacode/internal/config"
 	"github.com/yottadynamics/yottacode/internal/contextwindow"
 	"github.com/yottadynamics/yottacode/internal/filerefs"
+	"github.com/yottadynamics/yottacode/internal/memory"
 	"github.com/yottadynamics/yottacode/internal/skills"
 )
 
@@ -484,5 +488,64 @@ func TestContextPercentLabel_RoundsAndHandlesEdge(t *testing.T) {
 	// window shouldn't render as "110%".
 	if got := contextPercentLabel(150, 100); got != "100%" {
 		t.Errorf("150/100 = %q, want 100%% (capped)", got)
+	}
+}
+
+func TestContext_AttributesComposedMemoryAndFullCompactionFloor(t *testing.T) {
+	m := newTestModel(t)
+	t.Setenv("YOTTACODE_HOME", "")
+	m.baseSystemPrompt = "BASE"
+	m.fileCfg.Context.DefaultWindow = 4000
+	m.fileCfg.Retrieval = config.RetrievalConfig{Enabled: true, TopK: 1, MinScore: 0.05}
+	m.cfg.Compaction = &agent.CompactionConfig{}
+	project := filepath.Join(m.cwd, ".yottacode", "YOTTACODE.md")
+	writeUnderDir(t, project, strings.Repeat("project instructions ", 10))
+	memDir, err := memory.UserMemoryDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	selected := filepath.Join(memDir, "ripgrep.md")
+	writeUnderDir(t, selected, "---\nname: ripgrep\ntype: reference\ndescription: search tools\n---\n"+strings.Repeat("Use ripgrep for code search. ", 15))
+	writeUnderDir(t, filepath.Join(memDir, "kubernetes.md"), "---\nname: kubernetes\ntype: reference\ndescription: cluster region\n---\nCluster runs in europe-west1.\n")
+
+	m.sess.Messages = []adapter.Message{{Role: adapter.RoleSystem, Content: "BASE"}}
+	legacy := ansi.Strip(renderContextReport(&m))
+	if value := legendValue(t, legacy, "Memory files"); value != "0" {
+		t.Fatalf("unattributed prompt should not show disk files; memory = %s", value)
+	}
+	m, _ = reloadMemoryNow(m, "")
+	cold := ansi.Strip(renderContextReport(&m))
+	if !strings.Contains(cold, "YOTTACODE.md") || !strings.Contains(cold, "MEMORY.md") || strings.Contains(cold, "ripgrep.md") {
+		t.Fatalf("cold start should attribute anchors/indexes but no bodies:\n%s", cold)
+	}
+
+	m.rebuildSystemPromptForTurn(context.Background(), "should I use ripgrep")
+	m.refreshTurnCompactionConfig()
+	report := ansi.Strip(renderContextReport(&m))
+	if !strings.Contains(report, "ripgrep.md") || strings.Contains(report, "kubernetes.md") {
+		t.Fatalf("expected only the selected body in the report:\n%s", report)
+	}
+	memoryTokens := legendValue(t, report, "Memory files")
+	if memoryTokens == "0" {
+		t.Fatal("expected composed memory tokens")
+	}
+	full, _ := contextwindow.SplitMessages(m.sess.Messages)
+	residual := legendValue(t, report, "System prompt")
+	if residual == formatTokens(full) {
+		t.Fatal("memory must be carved out of the System prompt bucket")
+	}
+	if want := contextSummaryLine(full, m.contextWindow(), m.modelName); !strings.Contains(report, want) {
+		t.Errorf("report should keep the full prompt total %q:\n%s", want, report)
+	}
+	wantFloor := "floor≈" + formatTokens(full+int(m.cfg.Compaction.TargetRatio*float64(m.contextWindow()))) + " + messages"
+	if !strings.Contains(report, wantFloor) {
+		t.Errorf("compaction diagnostics missing %q:\n%s", wantFloor, report)
+	}
+	writeUnderDir(t, project, strings.Repeat("edited after composition ", 500))
+	if err := os.Remove(selected); err != nil {
+		t.Fatal(err)
+	}
+	if got := ansi.Strip(renderContextReport(&m)); got != report {
+		t.Fatalf("disk edits changed attribution before recomposition:\n%s", got)
 	}
 }

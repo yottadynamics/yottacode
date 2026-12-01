@@ -8,6 +8,12 @@ the project uses semantic versioning once it's past `1.0.0`.
 
 worktree-dispatcher-ga
 - Keep `dispatch` and `integrate` behind their experimental opt-in while integration serialization, dirty-state protection, and branch provenance validation harden the feature.
+### Fixed
+
+- **Context windows for measured ChatGPT-account gpt-6 models.** Ship a 900K floor for `gpt-6.2-astra` and a 600K floor for `gpt-6.2-sol`, `gpt-6.1-terra`, and `gpt-6-luna`. Other models do not inherit a family floor.
+- **Cold-start prompts no longer inject every memory body.** Session open, resume, and `/memory` reload keep USER.md, YOTTACODE.md, and the MEMORY.md indexes and leave body selection to per-turn retrieval. With `retrieval.enabled = false`, bodies are still injected. Applying `/skills` mid-turn no longer replaces the active prompt or drops selected memories, recall, or the resume summary; the next turn composes its prompt with the new skill set.
+- **`/context` attributes only memory actually in the composed prompt.** Memory is counted once, including selected bodies, and the compaction floor still includes the full system prompt.
+
 ### Changed
 
 - `/model` keeps its popup size when switching providers. When provider tabs overflow, it shows the selected provider, its position, and the next provider if space permits. LSP sync notes in tool cards keep their text without the leading circle; completion checkmarks are unchanged.
