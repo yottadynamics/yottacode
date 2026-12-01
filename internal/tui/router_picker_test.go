@@ -15,6 +15,34 @@ import (
 	"github.com/yottadynamics/yottacode/internal/session"
 )
 
+func TestRouterPicker_OpenAIAuthInteractiveKeyboardSelection(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	modelsPath := filepath.Join(os.Getenv("HOME"), ".yottacode", "auth", "openai-auth-models.json")
+	if err := os.MkdirAll(filepath.Dir(modelsPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(modelsPath, []byte(`{"models":["gpt-5.5","gpt-5.6-luna"]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Default()
+	cfg.Providers = []config.Provider{{Name: "openai-auth", Kind: "openai-auth", BaseURL: "https://chatgpt.com/backend-api/codex"}}
+	m := Model{routerPicker: &routerPickerState{cursor: rowSmartPrimary, mode: config.RouterModeOff, models: routerPickerModels(cfg), visibleRows: routerPickerVisibleRows}, routerPickerOpen: true, transcript: &strings.Builder{}}
+	m, _ = m.updateRouterPicker(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if m.routerPicker.selecting != "smart" {
+		t.Fatalf("advisor row did not open selection: %q", m.routerPicker.selecting)
+	}
+	for m.routerPicker.modelCursor < 0 || m.routerPicker.models[m.routerPicker.modelCursor].ref != "openai-auth:gpt-5.5" {
+		if m.routerPicker.modelCursor >= len(m.routerPicker.models)-1 {
+			t.Fatalf("openai-auth:gpt-5.5 not reachable; models=%v", m.routerPicker.models)
+		}
+		m, _ = m.updateRouterPicker(tea.KeyPressMsg{Code: tea.KeyDown})
+	}
+	m, _ = m.updateRouterPicker(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if got := chainPrimary(m.routerPicker.smartChain); got != "openai-auth:gpt-5.5" {
+		t.Fatalf("advisor selection = %q; models=%v; transcript=%q", got, m.routerPicker.models, m.transcript.String())
+	}
+}
+
 func TestRouterPickerModels_EnumeratesProviderModels(t *testing.T) {
 	models := routerPickerModels(routerTestConfig())
 
@@ -178,18 +206,18 @@ func TestUpdateRouterPicker_EscClosesMenu(t *testing.T) {
 func TestRouterPicker_ToggleOnWithoutModels(t *testing.T) {
 	m := Model{
 		routerPickerOpen: true,
-		routerPicker:     &routerPickerState{cursor: 0, mode: config.RouterModeOff},
+		routerPicker:     &routerPickerState{cursor: rowRouting, mode: config.RouterModeOff},
 		transcript:       &strings.Builder{},
 	}
 	m, _ = m.updateRouterPicker(tea.KeyPressMsg{Code: tea.KeyEnter})
 	if !m.routerPickerOpen {
 		t.Error("toggling on without models should keep the picker open")
 	}
-	if m.routerPicker.mode != config.RouterModeOff {
-		t.Errorf("working mode should remain off, got %q", m.routerPicker.mode)
+	if m.routerPicker.mode != config.RouterModeAuto {
+		t.Errorf("working mode should be pending auto, got %q", m.routerPicker.mode)
 	}
 	if m.routerPicker.note == "" {
-		t.Error("expected a note prompting to set models first")
+		t.Error("expected a note explaining that both role models are required")
 	}
 	if m.routerMode == config.RouterModeAuto {
 		t.Error("routing must not actually be live until models are set")
@@ -212,6 +240,92 @@ func TestRouterPicker_EnableAfterEscapeWithOneModel(t *testing.T) {
 // models below" flow end-to-end: toggle On (pending), pick fast, pick
 // smart — routing turns on as soon as the pair is complete, all without
 // leaving the picker.
+func TestRouterPicker_RefreshesActiveAdaptersAfterModelChange(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-test")
+	seed := config.Default()
+	seed.Providers = []config.Provider{{Name: "anthropic", Kind: "anthropic", BaseURL: "https://api.anthropic.com", APIKeyEnv: "ANTHROPIC_API_KEY", Models: []config.Model{{Name: "claude-haiku-4-5"}, {Name: "claude-opus-4-6"}, {Name: "claude-sonnet-4-6"}}}}
+	seed.Router.Mode = config.RouterModeAuto
+	seed.Router.ImplementerModel = "anthropic:claude-haiku-4-5"
+	seed.Router.AdvisorModel = "anthropic:claude-opus-4-6"
+	if err := config.Save(seed, ""); err != nil {
+		t.Fatal(err)
+	}
+	m := Model{routerMode: config.RouterModeAuto, routerPickerOpen: true, subagentTool: &agent.AgentTool{}, cfg: agent.LoopConfig{Adapter: &scriptedAdapter{}}, transcript: &strings.Builder{}}
+	m.openRouterPicker()
+	m, _ = commitRouterMode(m, config.RouterModeAuto)
+	if m.router == nil {
+		t.Fatal("setup did not build router")
+	}
+	m.routerPicker.mode = config.RouterModeAuto
+	old := m.router.ImplementerModel
+	m, _ = m.commitRouterEntry("fast", "anthropic:claude-sonnet-4-6")
+	if m.router == nil || m.router.ImplementerModel == old || m.router.ImplementerModel != "claude-sonnet-4-6" {
+		t.Fatalf("live implementer was not refreshed: old=%q new=%q", old, routerImplementerModel(m.router))
+	}
+	if !m.subagentTool.RouteAuto || m.subagentTool.ImplementerModel != "claude-sonnet-4-6" {
+		t.Fatalf("live subagent wiring is stale: route=%v model=%q", m.subagentTool.RouteAuto, m.subagentTool.ImplementerModel)
+	}
+}
+
+func TestRouterPicker_OpenAIAuthRoutingPersistsAfterEnable(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	modelsPath := filepath.Join(os.Getenv("HOME"), ".yottacode", "auth", "openai-auth-models.json")
+	if err := os.MkdirAll(filepath.Dir(modelsPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(modelsPath, []byte(`{"models":["gpt-5.5","gpt-5.6-luna"]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	seed := config.Default()
+	seed.Providers = []config.Provider{{Name: "openai-auth", Kind: "openai-auth", BaseURL: "https://chatgpt.com/backend-api/codex"}}
+	if err := config.Save(seed, ""); err != nil {
+		t.Fatal(err)
+	}
+	m := Model{routerPickerOpen: true, routerMode: config.RouterModeOff, subagentTool: &agent.AgentTool{}, cfg: agent.LoopConfig{Adapter: &scriptedAdapter{}}, transcript: &strings.Builder{}, routerPicker: &routerPickerState{mode: config.RouterModeAuto, models: routerPickerModels(seed), visibleRows: routerPickerVisibleRows}}
+	m, _ = m.commitRouterEntry("fast", "openai-auth:gpt-5.5")
+	m, _ = m.commitRouterEntry("smart", "openai-auth:gpt-5.6-luna")
+	got, err := config.LoadDefault()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Router.ImplementerModel != "openai-auth:gpt-5.5" || got.Router.AdvisorModel != "openai-auth:gpt-5.6-luna" || got.Router.Mode != config.RouterModeAuto {
+		t.Fatalf("persisted router = %+v; transcript=%q", got.Router, m.transcript.String())
+	}
+}
+
+func TestRouterPicker_EnablesFromOffAfterBothModelsAreSelected(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-test")
+	seed := config.Default()
+	seed.Providers = []config.Provider{{Name: "anthropic", Kind: "anthropic", BaseURL: "https://api.anthropic.com", APIKeyEnv: "ANTHROPIC_API_KEY", Models: []config.Model{{Name: "claude-haiku-4-5"}, {Name: "claude-opus-4-6"}}}}
+	if err := config.Save(seed, ""); err != nil {
+		t.Fatal(err)
+	}
+	m := Model{
+		routerPickerOpen: true,
+		routerMode:       config.RouterModeOff,
+		subagentTool:     &agent.AgentTool{},
+		cfg:              agent.LoopConfig{Adapter: &scriptedAdapter{}},
+		transcript:       &strings.Builder{},
+		routerPicker: &routerPickerState{
+			mode:        config.RouterModeOff,
+			models:      []routerModelEntry{{ref: "anthropic:claude-haiku-4-5"}, {ref: "anthropic:claude-opus-4-6"}},
+			visibleRows: routerPickerVisibleRows,
+		},
+	}
+	m, _ = m.commitRouterEntry("fast", "anthropic:claude-haiku-4-5")
+	m, _ = m.commitRouterEntry("smart", "anthropic:claude-opus-4-6")
+	if m.routerPicker.mode != config.RouterModeOff || m.routerMode != config.RouterModeOff {
+		t.Fatalf("model selection should not enable routing: picker=%q live=%q", m.routerPicker.mode, m.routerMode)
+	}
+	m.routerPicker.cursor = rowRouting
+	m, _ = m.updateRouterPicker(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if m.routerMode != config.RouterModeAuto || !m.subagentTool.RouteAuto {
+		t.Fatalf("routing did not enable from off: picker=%q live=%q routeAuto=%v transcript=%q", m.routerPicker.mode, m.routerMode, m.subagentTool.RouteAuto, m.transcript.String())
+	}
+}
+
 func TestRouterPicker_EnableThenPickModels(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-test")
@@ -239,12 +353,13 @@ func TestRouterPicker_EnableThenPickModels(t *testing.T) {
 	}
 
 	// Toggle On — pending (no models yet).
+	m.routerPicker.cursor = rowRouting
 	m, _ = m.updateRouterPicker(tea.KeyPressMsg{Code: tea.KeyEnter})
 	if m.routerMode == config.RouterModeAuto {
 		t.Fatal("should not be live before models are set")
 	}
 
-	// Pick Fast: cursor to the Fast model row, Enter (sub-list), select first model.
+	// Pick Fast: cursor to the Implementer row, Enter (sub-list), select first model.
 	m.routerPicker.cursor = rowFastPrimary
 	m, _ = m.updateRouterPicker(tea.KeyPressMsg{Code: tea.KeyEnter}) // open fast sub-list
 	m, _ = m.updateRouterPicker(tea.KeyPressMsg{Code: tea.KeyEnter}) // select models[0] = haiku
@@ -252,19 +367,24 @@ func TestRouterPicker_EnableThenPickModels(t *testing.T) {
 		t.Fatal("still pending after only the fast model is set")
 	}
 
-	// Pick Smart: cursor to the Smart model row, open sub-list, move to opus, select.
+	// Pick Advisor: cursor to the Advisor model row, open sub-list, move to opus, select.
 	m.routerPicker.cursor = rowSmartPrimary
 	m, _ = m.updateRouterPicker(tea.KeyPressMsg{Code: tea.KeyEnter}) // open smart sub-list
 	m, _ = m.updateRouterPicker(tea.KeyPressMsg{Code: tea.KeyDown})  // to models[1] = opus
 	m, _ = m.updateRouterPicker(tea.KeyPressMsg{Code: tea.KeyEnter}) // select
-	if m.routerMode == config.RouterModeAuto {
-		t.Fatal("selecting both models should not enable routing before explicit toggle")
+	if m.routerMode != config.RouterModeAuto {
+		t.Fatal("pending routing should enable once both models are selected")
 	}
+	if !m.subagentTool.RouteAuto {
+		t.Error("pending completion should wire RouteAuto")
+	}
+	m.routerPicker.mode = config.RouterModeOff
+	m.routerMode = config.RouterModeOff
+	m.subagentTool.RouteAuto = false
 	m.routerPicker.cursor = rowRouting
 	m, _ = m.updateRouterPicker(tea.KeyPressMsg{Code: tea.KeyEnter})
-
-	if !m.subagentTool.RouteAuto {
-		t.Error("completing the pair should wire RouteAuto")
+	if m.routerMode != config.RouterModeAuto || !m.subagentTool.RouteAuto {
+		t.Error("explicitly enabling Routing should wire RouteAuto")
 	}
 	reloaded, _ := config.LoadDefault()
 	if reloaded.Router.Mode != config.RouterModeAuto {
