@@ -187,15 +187,16 @@ func TestSaveQueueNeverWritesConcurrentlyUnderChurn(t *testing.T) {
 // pointer field fails here until someone decides whether Snapshot must copy it.
 func TestSnapshotCoversAllReferenceFields(t *testing.T) {
 	audited := map[string]string{
-		"Message.Images":     "never modified after append; shared",
-		"Message.ToolCalls":  "annotateToolCallLocked writes in place; cloned",
-		"Message.Citations":  "never modified after append; shared",
-		"Message.Usage":      "replaced wholesale, never written through; shared",
-		"Message.Timestamp":  "replaced wholesale; shared",
-		"Message.LatencyMS":  "replaced wholesale; shared",
-		"Message.TTFTMs":     "replaced wholesale; shared",
-		"Message.WallTimeMS": "replaced wholesale; shared",
-		"ToolCall.LatencyMS": "replaced wholesale; shared",
+		"Message.SystemMemoryFiles": "replaced wholesale; shared",
+		"Message.Images":            "never modified after append; shared",
+		"Message.ToolCalls":         "annotateToolCallLocked writes in place; cloned",
+		"Message.Citations":         "never modified after append; shared",
+		"Message.Usage":             "replaced wholesale, never written through; shared",
+		"Message.Timestamp":         "replaced wholesale; shared",
+		"Message.LatencyMS":         "replaced wholesale; shared",
+		"Message.TTFTMs":            "replaced wholesale; shared",
+		"Message.WallTimeMS":        "replaced wholesale; shared",
+		"ToolCall.LatencyMS":        "replaced wholesale; shared",
 	}
 	for name, typ := range map[string]reflect.Type{
 		"Message":  reflect.TypeOf(adapter.Message{}),

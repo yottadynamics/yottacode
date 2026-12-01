@@ -50,6 +50,15 @@ type ImageBlock struct {
 	MediaType string `json:"media_type"` // e.g. "image/png", "image/jpeg"
 }
 
+// SystemMemoryFile attributes a byte range in a composed system prompt to
+// its source file. Start and End are offsets into Message.Content. Shared
+// prompt framing is not attributed to any file.
+type SystemMemoryFile struct {
+	Path  string `json:"path"`
+	Start int    `json:"start"`
+	End   int    `json:"end"`
+}
+
 // Message is the neutral conversation unit the agent persists and replays.
 // Tool-role messages carry ToolCallID to bind them to the call they answer.
 type Message struct {
@@ -69,6 +78,9 @@ type Message struct {
 	// between user turns. Other adapters ignore it (their providers
 	// cache the longest stable prefix automatically). 0 = no hint.
 	CacheHeadBytes int `json:"cache_head_bytes,omitempty"`
+	// SystemMemoryFiles is immutable composition metadata for local context
+	// accounting. Providers receive Content, not these source paths.
+	SystemMemoryFiles []SystemMemoryFile `json:"system_memory_files,omitempty"`
 	// Usage is the provider-reported token counts for the turn that
 	// produced this message. Pointer so nil ≠ "zero tokens" — adapters
 	// that didn't observe usage data leave it unset, and the /usage

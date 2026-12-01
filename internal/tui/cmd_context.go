@@ -15,7 +15,6 @@ import (
 	"github.com/yottadynamics/yottacode/internal/agent"
 	"github.com/yottadynamics/yottacode/internal/contextwindow"
 	"github.com/yottadynamics/yottacode/internal/filerefs"
-	"github.com/yottadynamics/yottacode/internal/memory"
 	"github.com/yottadynamics/yottacode/internal/skills"
 )
 
@@ -69,8 +68,8 @@ type skillEntry struct {
 // surface (above the cmdline) rather than into chat
 // history — the report is transient inspection, so keeping it out of
 // scrollback / the transcript / resume replay avoids cluttering the
-// conversation record. The body is snapshotted here (it reads memory
-// files from disk and walks the skill set) and held in
+// conversation record. The body is snapshotted from
+// the composed messages and the current skill set and held in
 // m.contextReportBody until any key dismisses the overlay; see View()
 // and the KeyMsg handler in Update. Read-only inspection; registered
 // with PreservesTurn=true so it's safe to invoke while a turn is
@@ -144,15 +143,14 @@ func (m Model) windowedContextReportBody() string {
 func renderContextReport(m *Model) string {
 	window := m.contextWindow()
 	msgs := m.lockedMessages()
-	sysTok, convoTok := contextwindow.SplitMessages(msgs)
-
+	fullSystemTokens, convoTok := contextwindow.SplitMessages(msgs)
 	sysToolTokens, mcpToolTokens := contextToolTokens(m)
+	fullToolTokens := sysToolTokens + mcpToolTokens
 
-	memFiles := loadContextMemoryFiles(m.cwd)
-	memTokens := 0
-	for _, f := range memFiles {
-		memTokens += f.tokens
-	}
+	// Memory is already in the composed system messages. Move just the
+	// attributed contribution into its own display bucket.
+	memFiles, memTokens := contextMemoryFiles(msgs, m.cwd)
+	sysTok := fullSystemTokens - memTokens
 
 	// Skills get their own bucket, carved OUT of System tools rather than
 	// added on top. An enabled skill's in-window cost — its name+description
@@ -171,7 +169,8 @@ func renderContextReport(m *Model) string {
 			skillTokens += r.tokens
 		}
 	}
-	sysToolTokens = max(sysToolTokens-skillTokens, 0)
+	skillTokens = min(skillTokens, sysToolTokens)
+	sysToolTokens -= skillTokens
 
 	// Bucket colors are picked for mutual contrast in the bar + legend.
 	// Memory files (was Warning/yellow) and Messages (was Assistant/teal)
@@ -199,7 +198,7 @@ func renderContextReport(m *Model) string {
 	out.WriteString(renderMenuHeader("Context", "Window usage, compaction status, and prompt contributors.", m.popupWidth()))
 	out.WriteString("\n")
 
-	out.WriteString(renderContextDiagnostics(m, buckets, used, window, sysTok, sysToolTokens+skillTokens+mcpToolTokens, convoTok))
+	out.WriteString(renderContextDiagnostics(m, buckets, used, window, fullSystemTokens, fullToolTokens, convoTok))
 	out.WriteString("\n\n")
 
 	out.WriteString(styleSplashTitle.Render("Estimated usage by category"))
@@ -288,7 +287,10 @@ func contextCompactionStatus(m *Model, used, window, systemTokens, toolTokens, m
 	if cc == nil {
 		return "disabled (not wired)"
 	}
-	if window <= 0 || cc.Window <= 0 {
+	m.histMu.Lock()
+	activeWindow, targetRatio := cc.Window, cc.TargetRatio
+	m.histMu.Unlock()
+	if window <= 0 || activeWindow <= 0 {
 		return "disabled (window unavailable or irreducible floor too high)"
 	}
 	threshold := deriveCompactionThreshold(m.fileCfg.Context.AutoThreshold)
@@ -302,7 +304,7 @@ func contextCompactionStatus(m *Model, used, window, systemTokens, toolTokens, m
 	} else {
 		parts = append(parts, fmt.Sprintf("%s until trigger", formatTokens(max(trigger-used, 0))))
 	}
-	floor := systemTokens + toolTokens + int(cc.TargetRatio*float64(window))
+	floor := systemTokens + toolTokens + int(targetRatio*float64(window))
 	parts = append(parts, fmt.Sprintf("floor≈%s + messages %s", formatTokens(floor), formatTokens(messageTokens)))
 	return strings.Join(parts, "; ")
 }
@@ -336,40 +338,31 @@ func contextToolTokens(m *Model) (sysTokens, mcpTokens int) {
 		contextwindow.EstimateToolSchemas(mcp)
 }
 
-// loadContextMemoryFiles reads the same memory sources SystemPrompt
-// injects, returning one entry per discovered file. Missing files are
-// silently skipped (memory.Load already handles that path).
-func loadContextMemoryFiles(cwd string) []memoryFileEntry {
-	mem, err := memory.Load(cwd)
-	if err != nil {
-		return nil
+// contextMemoryFiles uses file spans captured at composition time. Cumulative
+// rounding gives each row its share without creating tokens when a message
+// contains several small files. Older messages without spans remain entirely
+// in the System prompt bucket.
+func contextMemoryFiles(msgs []adapter.Message, cwd string) (files []memoryFileEntry, tokens int) {
+	for _, msg := range msgs {
+		if msg.Role != adapter.RoleSystem {
+			continue
+		}
+		var bytes, previousEnd int
+		for _, f := range msg.SystemMemoryFiles {
+			if f.Path == "" || f.Start < previousEnd || f.End <= f.Start || f.End > len(msg.Content) {
+				continue
+			}
+			// EstimateText uses a byte-based heuristic; use the running sum
+			// of attributed bytes to apportion its rounding across rows.
+			before := contextwindow.EstimateText(msg.Content[:bytes])
+			bytes += f.End - f.Start
+			rowTokens := contextwindow.EstimateText(msg.Content[:bytes]) - before
+			previousEnd = f.End
+			files = append(files, memoryFileEntry{label: displayPath(f.Path, cwd), tokens: rowTokens})
+			tokens += rowTokens
+		}
 	}
-	var out []memoryFileEntry
-	if mem.UserText != "" {
-		out = append(out, memoryFileEntry{
-			label:  displayPath(mem.UserPath, cwd),
-			tokens: contextwindow.EstimateText(mem.UserText),
-		})
-	}
-	if mem.ProjectText != "" {
-		out = append(out, memoryFileEntry{
-			label:  displayPath(mem.ProjectPath, cwd),
-			tokens: contextwindow.EstimateText(mem.ProjectText),
-		})
-	}
-	if mem.UserMemoryIndex != "" {
-		out = append(out, memoryFileEntry{
-			label:  displayPath(mem.UserMemoryDir+"/MEMORY.md", cwd),
-			tokens: contextwindow.EstimateText(mem.UserMemoryIndex),
-		})
-	}
-	if mem.ProjectMemoryIndex != "" {
-		out = append(out, memoryFileEntry{
-			label:  displayPath(mem.ProjectMemoryDir+"/MEMORY.md", cwd),
-			tokens: contextwindow.EstimateText(mem.ProjectMemoryIndex),
-		})
-	}
-	return out
+	return files, tokens
 }
 
 // loadContextSkillEntries collects every skill + custom command into a
@@ -660,7 +653,7 @@ func renderContextMemorySection(files []memoryFileEntry) string {
 	if len(files) == 0 {
 		out.WriteString("  ")
 		out.WriteString(styleMeta.Render(
-			"(no memory files — USER.md, YOTTACODE.md, or MEMORY.md will appear here)"))
+			"(no memory files attributed in the composed prompt)"))
 		return out.String()
 	}
 	pathWidth := 0

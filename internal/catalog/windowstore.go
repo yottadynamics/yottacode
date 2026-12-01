@@ -28,8 +28,8 @@ import (
 //
 // ResolveWindow consults the store via WindowFor, between the curated
 // catalog and the default floor. "prefix" matches the model id case-
-// insensitively; an exact id is just a full-length prefix. Lookup prefers
-// the LONGEST matching prefix so a specific id wins over a broad family
+// insensitively unless "exact" is true, which requires an equal ID. Lookup
+// prefers the longest matching entry so a specific id wins over a broad family
 // entry regardless of file order, and the overlay wins over the baseline.
 
 //go:embed context-windows.json
@@ -39,6 +39,8 @@ var embeddedWindowsJSON []byte
 type WindowStoreEntry struct {
 	Prefix string `json:"prefix"`
 	Window int    `json:"window"`
+	// Exact prevents a measured ID from covering unmeasured suffix variants.
+	Exact bool `json:"exact,omitempty"`
 }
 
 // windowStoreFile is the on-disk / embedded shape. Comment is ignored on
@@ -116,7 +118,8 @@ func parseWindowEntries(raw []byte) []WindowStoreEntry {
 		if strings.TrimSpace(e.Prefix) == "" || e.Window <= 0 {
 			continue
 		}
-		out = append(out, WindowStoreEntry{Prefix: strings.ToLower(e.Prefix), Window: e.Window})
+		e.Prefix = strings.ToLower(e.Prefix)
+		out = append(out, e)
 	}
 	return out
 }
@@ -136,7 +139,7 @@ func windowStoreLookup(tag string) (int, bool) {
 	overlay, baseline := loadWindowStore()
 	for _, set := range [][]WindowStoreEntry{overlay, baseline} {
 		for _, e := range set {
-			if strings.HasPrefix(tag, e.Prefix) {
+			if tag == e.Prefix || (!e.Exact && strings.HasPrefix(tag, e.Prefix)) {
 				return e.Window, true
 			}
 		}

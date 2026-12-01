@@ -10,8 +10,10 @@ import (
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 
 	"github.com/yottadynamics/yottacode/internal/adapter"
+	openaiauth "github.com/yottadynamics/yottacode/internal/auth/openai"
 	"github.com/yottadynamics/yottacode/internal/catalog"
 	"github.com/yottadynamics/yottacode/internal/config"
 )
@@ -324,6 +326,72 @@ default_model = "other-model"
 	post := m.transcript.String()[len(pre):]
 	if !strings.Contains(post, "prompt cache resets") {
 		t.Errorf("picker-driven mid-session model switch should warn about the cache reset; new transcript:\n%s", post)
+	}
+}
+
+// openai-auth model discovery is account-scoped and can advance independently
+// of the static [[providers.models]] snapshot in config.toml. Enter must accept
+// a newly probed model shown by /model even when that stale config list only
+// contains older GPT generations.
+func TestModelPicker_OpenAIAuthSelectsNewlyDiscoveredModel(t *testing.T) {
+	m := newTestModel(t)
+	seedConfigTOML(t, `
+[active]
+provider = "openai-auth"
+default_model = "gpt-5.6-terra"
+
+[[providers]]
+name = "openai-auth"
+kind = "openai-auth"
+base_url = "https://chatgpt.com/backend-api/codex"
+default_model = "gpt-5.5"
+
+  [[providers.models]]
+  name = "gpt-5.5"
+`)
+	cfg, err := config.LoadDefault()
+	if err != nil {
+		t.Fatalf("LoadDefault: %v", err)
+	}
+	prov := *cfg.FindProvider("openai-auth")
+	m.modelName = "gpt-5.6-terra"
+	m.activeProfile = "openai-auth"
+	path, err := openaiauth.DefaultModelsPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := openaiauth.SaveModels(path, openaiauth.ModelsFile{Models: []string{"gpt-6.0-terra", "gpt-5.6-terra"}}); err != nil {
+		t.Fatal(err)
+	}
+
+	m.provider = "openai-auth"
+	m, _ = modelShortcutSwitch(m, "gpt-5.5")
+	if m.modelName != "gpt-5.6-terra" {
+		t.Fatalf("shortcut switched to a TOML-only model: %q", m.modelName)
+	}
+
+	cmd := m.openModelPicker(prov)
+	m, _ = applyMsg(m, cmd())
+	if len(m.modelPicker.entries) != 2 {
+		t.Fatalf("picker should show only cached models: %+v", m.modelPicker.entries)
+	}
+	if got := m.modelPicker.entries[m.modelPicker.cursor].ID; got != "gpt-5.6-terra" {
+		t.Fatalf("cursor = %q, want current model", got)
+	}
+	m, _ = applyMsg(m, tea.KeyPressMsg{Code: tea.KeyUp})
+	m, _ = applyMsg(m, tea.KeyPressMsg{Code: tea.KeyEnter})
+	if m.modelPickerOpen {
+		t.Fatal("Enter should close the picker")
+	}
+	if m.modelName != "gpt-6.0-terra" {
+		t.Fatalf("modelName = %q, want gpt-6.0-terra", m.modelName)
+	}
+	saved, err := config.LoadDefault()
+	if err != nil {
+		t.Fatalf("reload config: %v", err)
+	}
+	if saved.Active.DefaultModel != "gpt-6.0-terra" {
+		t.Fatalf("saved active model = %q, want gpt-6.0-terra", saved.Active.DefaultModel)
 	}
 }
 
@@ -1020,5 +1088,49 @@ func TestModelPicker_PickerListResultsAreDisplayed(t *testing.T) {
 	}
 	if m.modelPicker.entries[0].ID != "first" || m.modelPicker.entries[1].ID != "second" {
 		t.Errorf("entries out of order: %+v", m.modelPicker.entries)
+	}
+}
+
+// A compact strip previews the right-arrow destination without taking space
+// from the current provider or switch hint on narrow terminals.
+func TestModelPickerNextProviderPreview(t *testing.T) {
+	p := modelPickerState{}
+	for i := range 12 {
+		p.allProviders = append(p.allProviders, config.Provider{Name: fmt.Sprintf("p%d", i+1)})
+	}
+	for _, tc := range []struct {
+		index, width int
+		want         string
+	}{
+		{7, 48, "[ p8 ] → p9    ←/→ switch (8/12)"},
+		{11, 48, "[ p12 ] → p1    ←/→ switch (12/12)"},
+		{7, 30, "[ p8 ]    ←/→ switch (8/12)"},
+	} {
+		p.providerIdx = tc.index
+		got := strings.TrimSpace(stripANSI(renderProviderTabStrip(&p, tc.width)))
+		if got != tc.want {
+			t.Errorf("index %d width %d: got %q, want %q", tc.index, tc.width, got, tc.want)
+		}
+	}
+}
+
+// Switching to a provider late in an overflowing strip must not move the frame.
+func TestModelPickerStableFrame(t *testing.T) {
+	p := modelPickerState{visibleRows: 5}
+	for i := range 18 {
+		p.allProviders = append(p.allProviders, config.Provider{Name: fmt.Sprintf("provider-%d", i)})
+	}
+	for _, w := range []int{45, 100} {
+		p.loaded = false
+		p.providerIdx = 0
+		initial := renderModelPicker(&p, w)
+		p.providerIdx = 17
+		p.loaded = true
+		p.entries = make([]catalog.Model, 12)
+		p.windowTop = 2
+		got := renderModelPicker(&p, w)
+		if lipgloss.Width(got) != w || lipgloss.Height(got) != lipgloss.Height(initial) || !strings.Contains(stripANSI(got), "[ provider-17 ]") {
+			t.Fatalf("unstable frame or missing active tab at %d:\n%s", w, got)
+		}
 	}
 }

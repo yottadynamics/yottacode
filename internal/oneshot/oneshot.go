@@ -74,8 +74,8 @@ func Run(ctx context.Context, opts cli.ChatOptions, prompt string) error {
 	// score memory bodies against it directly and overwrite what Build
 	// already set. No two-phase rebuild needed: USER.md, YOTTACODE.md,
 	// and both MEMORY.md indexes always inject in full regardless.
-	semanticSys := memory.SystemPromptForSemantic(ctx, rt.BaseSystemPrompt, rt.Mem, prompt, rt.FileCfg.Retrieval, rt.EmbedClient)
-	agentruntime.RecomposeSystemPrompt(rt.Session, semanticSys, len(rt.BaseSystemPrompt))
+	semanticSys := memory.ComposeSystemPromptForSemantic(ctx, rt.BaseSystemPrompt, rt.Mem, prompt, rt.FileCfg.Retrieval, rt.EmbedClient)
+	agentruntime.RecomposeSystemPrompt(rt.Session, semanticSys)
 
 	// Attach @<path> file references found in the prompt to the user
 	// message. Mirrors the TUI startTurn path so `yottacode run "explain

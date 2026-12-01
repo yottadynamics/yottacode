@@ -219,8 +219,9 @@ func TestResponses_PropagatesIncompleteMessageStatus(t *testing.T) {
 }
 
 // TestRouter_PicksResponsesForOpenAIReasoningModels guards the routing
-// predicate: o-series and gpt-5* on api.openai.com → responsesAdapter,
-// everything else (gpt-4o, vLLM, Ollama, xAI, etc.) → chatAdapter.
+// predicate: o-series and parsed GPT families at major version 5 or later on
+// api.openai.com → responsesAdapter; everything else (GPT-4, vLLM, Ollama,
+// xAI, etc.) follows the provider's existing routing rules.
 func TestRouter_PicksResponsesForOpenAIReasoningModels(t *testing.T) {
 	cases := []struct {
 		cfg           Config
@@ -233,6 +234,9 @@ func TestRouter_PicksResponsesForOpenAIReasoningModels(t *testing.T) {
 		{Config{BaseURL: "https://api.openai.com/v1", Model: "gpt-5"}, true},
 		{Config{BaseURL: "https://api.openai.com/v1", Model: "gpt-5.4"}, true},
 		{Config{BaseURL: "https://api.openai.com/v1", Model: "gpt-5-thinking"}, true},
+		{Config{BaseURL: "https://api.openai.com/v1", Model: "gpt-6"}, true},
+		{Config{BaseURL: "https://api.openai.com/v1", Model: "gpt-6.1-codex"}, true},
+		{Config{BaseURL: "https://api.openai.com/v1", Model: "GPT-12-terra"}, true},
 
 		{Config{BaseURL: "https://api.openai.com/v1", Model: "gpt-4o"}, true},
 		{Config{BaseURL: "https://api.openai.com/v1", Model: "gpt-4.1"}, true},

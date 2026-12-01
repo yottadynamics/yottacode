@@ -27,6 +27,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/yottadynamics/yottacode/internal/adapter"
 )
 
 // Loaded carries the raw contents (and resolved paths) of every memory
@@ -130,14 +132,31 @@ func readOptional(path string) (string, error) {
 // section. Each section is framed as background reference — not as a
 // topic to describe.
 func SystemPrompt(base string, l Loaded) string {
+	return ComposeSystemPrompt(base, l).Content
+}
+
+// ComposeSystemPrompt records the file contributions as they are written,
+// after retrieval and shadowing, without re-reading or parsing the prompt.
+func ComposeSystemPrompt(base string, l Loaded) adapter.Message {
 	// Project shadows user: never inject a user-scope body whose name is
 	// owned by a project-scope memory in this repo. The per-turn path
 	// already shadowed before ranking (selectAcrossScopes); this covers
-	// the unfiltered paths (session start, skills change, /memory reload)
+	// the unfiltered paths (session start, /memory reload)
 	// and is a no-op when the user list was already shadowed.
 	l.UserMemories = shadowUserByProject(l.UserMemories, l.ProjectMemories)
+	msg := adapter.Message{Role: adapter.RoleSystem, CacheHeadBytes: len(base)}
 	var b strings.Builder
 	b.WriteString(base)
+	recordFile := func(path string, start int) {
+		if path != "" && start < b.Len() {
+			msg.SystemMemoryFiles = append(msg.SystemMemoryFiles, adapter.SystemMemoryFile{Path: path, Start: start, End: b.Len()})
+		}
+	}
+	writeFile := func(path, text string) {
+		start := b.Len()
+		b.WriteString(strings.TrimSpace(text))
+		recordFile(path, start)
+	}
 	wroteSection := false
 	maybeOpenBackground := func() {
 		if wroteSection {
@@ -149,15 +168,15 @@ func SystemPrompt(base string, l Loaded) string {
 	if l.UserText != "" {
 		maybeOpenBackground()
 		b.WriteString("\n\n## User preferences (background — do not recite)\n")
-		b.WriteString(strings.TrimSpace(l.UserText))
+		writeFile(l.UserPath, l.UserText)
 	}
 	if l.ProjectText != "" {
 		maybeOpenBackground()
 		b.WriteString("\n\n## Project context (background — do not describe or narrate the agent's architecture)\n")
-		b.WriteString(strings.TrimSpace(l.ProjectText))
+		writeFile(l.ProjectPath, l.ProjectText)
 	}
-	writeMemorySection(&b, "User memory index (background — do not narrate)", l.UserMemoryIndex, l.UserMemories, maybeOpenBackground)
-	writeMemorySection(&b, "Project memory index (background — do not narrate)", l.ProjectMemoryIndex, l.ProjectMemories, maybeOpenBackground)
+	writeMemorySection(&b, "User memory index (background — do not narrate)", l.UserMemoryDir, l.UserMemoryIndex, l.UserMemories, maybeOpenBackground, writeFile, recordFile)
+	writeMemorySection(&b, "Project memory index (background — do not narrate)", l.ProjectMemoryDir, l.ProjectMemoryIndex, l.ProjectMemories, maybeOpenBackground, writeFile, recordFile)
 	if wroteSection {
 		b.WriteString("\n\n---\nEnd of background. Take the user's request and act on it with the tools available. Do not narrate or describe how the agent works. ")
 		b.WriteString(saveNudge)
@@ -169,7 +188,8 @@ func SystemPrompt(base string, l Loaded) string {
 		b.WriteString("\n\n")
 		b.WriteString(saveNudge)
 	}
-	return b.String()
+	msg.Content = b.String()
+	return msg
 }
 
 // saveNudge is the proactive-memory closing line of the composed system
@@ -181,7 +201,7 @@ func SystemPrompt(base string, l Loaded) string {
 const saveNudge = "If this turn taught you something durable about the user or project — a preference, a correction, a validated approach, a fact you'd otherwise re-derive — persist it with memory_save before ending the turn."
 
 // writeMemorySection appends one scope's index + per-entry bodies.
-func writeMemorySection(b *strings.Builder, header, indexText string, entries []MemoryEntry, openBackground func()) {
+func writeMemorySection(b *strings.Builder, header, dir, indexText string, entries []MemoryEntry, openBackground func(), writeFile func(string, string), recordFile func(string, int)) {
 	if indexText == "" && len(entries) == 0 {
 		return
 	}
@@ -190,9 +210,10 @@ func writeMemorySection(b *strings.Builder, header, indexText string, entries []
 	b.WriteString(header)
 	if indexText != "" {
 		b.WriteString("\n")
-		b.WriteString(strings.TrimSpace(indexText))
+		writeFile(filepath.Join(dir, "MEMORY.md"), indexText)
 	}
 	for _, e := range entries {
+		start := b.Len()
 		b.WriteString("\n\n### ")
 		b.WriteString(e.Name)
 		if e.Type != "" {
@@ -206,6 +227,7 @@ func writeMemorySection(b *strings.Builder, header, indexText string, entries []
 		}
 		b.WriteString("\n")
 		b.WriteString(strings.TrimSpace(e.Body))
+		recordFile(e.Path, start)
 	}
 }
 

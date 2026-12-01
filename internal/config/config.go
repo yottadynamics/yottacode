@@ -1291,14 +1291,11 @@ func Validate(cfg Config) error {
 					p.Name, m.Name, m.ContextWindow)
 			}
 		}
-		// Free-form providers (Ollama, NVIDIA NIM, custom proxies)
-		// carry an empty Models[] catalog; the live model list is
-		// filled from /api/tags or /v1/models at runtime. Skip the
-		// membership check in that case so the user can declare
-		// `default_model = "..."` for a model the catalog hasn't
-		// been seeded with — config.Validate would otherwise reject
-		// every otherwise-valid free-form add.
-		if p.DefaultModel != "" && len(p.Models) > 0 {
+		// Account-discovered providers keep the authoritative model allow-list in
+		// their auth cache, not [[providers.models]]. The config snapshot can lag a
+		// fresh login, so do not reject a newly verified OpenAI-auth or Copilot
+		// default merely because the old TOML list does not contain it.
+		if p.DefaultModel != "" && len(p.Models) > 0 && !accountDiscoveredProviderKind(p.Kind) {
 			if _, ok := modelNames[p.DefaultModel]; !ok {
 				return fmt.Errorf("providers[%q]: default_model %q is not in models",
 					p.Name, p.DefaultModel)
@@ -1311,12 +1308,10 @@ func Validate(cfg Config) error {
 			return fmt.Errorf("active.provider %q does not match any [[providers]].name",
 				cfg.Active.Provider)
 		}
-		// Validate that active.default_model (when set) appears in the
-		// active provider's models catalog. Skipped when the provider's
-		// catalog is empty — that's the free-form shape (Ollama, NVIDIA
-		// NIM, custom proxies) where the catalog is filled at runtime
-		// via live /models fetch.
-		if active := cfg.FindProvider(cfg.Active.Provider); active != nil && len(active.Models) > 0 {
+		// Static catalogs require active.default_model membership. Account-
+		// discovered providers use their refreshed auth cache instead, so their
+		// config.models snapshot is intentionally not authoritative.
+		if active := cfg.FindProvider(cfg.Active.Provider); active != nil && len(active.Models) > 0 && !accountDiscoveredProviderKind(active.Kind) {
 			catalog := make(map[string]struct{}, len(active.Models))
 			for _, m := range active.Models {
 				catalog[m.Name] = struct{}{}
@@ -1704,6 +1699,12 @@ func providerKeyEnvHint(p *Provider) string {
 
 func inSlice(ss []string, s string) bool {
 	return slices.Contains(ss, s)
+}
+
+// accountDiscoveredProviderKind reports kinds whose model membership is stored
+// in an account-specific auth cache rather than the static config catalog.
+func accountDiscoveredProviderKind(kind string) bool {
+	return kind == "openai-auth" || kind == "copilot"
 }
 
 // FindProvider returns a pointer to the provider with the given name,

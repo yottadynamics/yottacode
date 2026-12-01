@@ -97,6 +97,26 @@ func TestResolveWindowForProvider_SeparatesNamesakeModels(t *testing.T) {
 	}
 }
 
+func TestResolveWindowForProvider_UsesOnlyMeasuredGPT6Floors(t *testing.T) {
+	useTempOverlay(t)
+	for _, tc := range []struct {
+		provider, model string
+		want            int
+	}{
+		{"openai-auth", "gpt-6.2-astra", 900_000},
+		{"openai-auth", "gpt-6.2-sol", 600_000},
+		{"openai-auth", "gpt-6.1-terra", 600_000},
+		{"openai-auth", "gpt-6-luna", 600_000},
+		{"openai-auth", "gpt-6.2-astra-mini", 128_000},
+		{"openai-auth", "gpt-6-unmeasured", 128_000},
+		{"openai", "gpt-6.2-astra", 128_000},
+	} {
+		if got := ResolveWindowForProvider(tc.provider, tc.model, 0, 128_000); got != tc.want {
+			t.Errorf("%s/%s = %d, want %d", tc.provider, tc.model, got, tc.want)
+		}
+	}
+}
+
 func TestResolveWindowForProvider_OverrideStillWins(t *testing.T) {
 	useTempOverlay(t)
 	if got := ResolveWindowForProvider("openai-auth", "gpt-5.5", 77_777, 999); got != 77_777 {

@@ -176,6 +176,7 @@ func WriteModelsDevSnapshot(path string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	retainModelsDevFloor(cat, loadEmbeddedModelsDev())
 	now := time.Now().UTC()
 	// Warm the in-memory cache so a same-process consumer (e.g. the refresh
 	// backfill that runs right after) reuses this fetch instead of hitting
@@ -196,6 +197,31 @@ func WriteModelsDevSnapshot(path string) (int, error) {
 		return 0, err
 	}
 	return len(cat), nil
+}
+
+// retainModelsDevFloor preserves the small set of offline compatibility
+// entries that also back Vertex discovery and host-specific window lookup.
+// A freshly published record wins; never carry forward whole catalogs.
+func retainModelsDevFloor(fresh, previous modelsDevCatalog) {
+	for _, entry := range [...]struct{ provider, model string }{
+		{"google-vertex", "gemini-2.5-pro"},
+		{"nvidia", "deepseek-ai/deepseek-v4-pro"},
+	} {
+		provider, ok := fresh[entry.provider]
+		if !ok {
+			continue
+		}
+		if _, exists := provider.Models[entry.model]; exists {
+			continue
+		}
+		if model, exists := previous[entry.provider].Models[entry.model]; exists {
+			if provider.Models == nil {
+				provider.Models = make(map[string]modelsDevModel)
+			}
+			provider.Models[entry.model] = model
+			fresh[entry.provider] = provider
+		}
+	}
 }
 
 func fetchModelsDevNet() (modelsDevCatalog, error) {

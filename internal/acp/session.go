@@ -266,11 +266,11 @@ func (s *acpSession) prompt(ctx context.Context, conn *coderacp.AgentSideConnect
 	// The TUI uses the same semantic path, but its turn UI remains responsive;
 	// bound this headless preparation explicitly.
 	retrievalCtx, retrievalCancel := context.WithTimeout(ctx, 750*time.Millisecond)
-	base := memory.SystemPromptForSemantic(retrievalCtx, s.rt.BaseSystemPrompt, s.rt.Mem, text, s.rt.FileCfg.Retrieval, s.rt.EmbedClient)
+	prompt := memory.ComposeSystemPromptForSemantic(retrievalCtx, s.rt.BaseSystemPrompt, s.rt.Mem, text, s.rt.FileCfg.Retrieval, s.rt.EmbedClient)
 	retrievalCancel()
 	s.historyMu.Lock()
 	if len(s.rt.Session.Messages) > 0 && s.rt.Session.Messages[0].Role == adapter.RoleSystem {
-		s.rt.Session.Messages[0].Content = base
+		s.rt.Session.Messages[0] = prompt
 	}
 	submitted := time.Now()
 	s.rt.Session.Messages = append(s.rt.Session.Messages, adapter.Message{Role: adapter.RoleUser, Content: userContent, Timestamp: &submitted})

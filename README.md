@@ -190,6 +190,7 @@ Browse the full documentation online at **[yottacode.ai/docs](https://yottacode.
 | [`docs/configuration.md`](docs/configuration.md) | Flags, env vars, config file, diagnostics |
 | [`docs/providers.md`](docs/providers.md) | Provider setup and switching |
 | [`docs/models.md`](docs/models.md) | Model configuration |
+| [`docs/model-catalog-refresh.md`](docs/model-catalog-refresh.md) | Refresh embedded, OAuth, and live provider model catalogs |
 | [`docs/tools.md`](docs/tools.md) | Built-in tools and approval behavior |
 | [`docs/lsp.md`](docs/lsp.md) | LSP code intelligence for Go, TypeScript/JavaScript, Python, and Rust |
 | [`docs/github.md`](docs/github.md) | GitHub integration: auth, tools, permissions |

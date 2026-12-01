@@ -38,8 +38,8 @@ func modelsServer(t *testing.T, body string) *httptest.Server {
 		if got := r.Header.Get("Authorization"); !strings.HasPrefix(got, "Bearer ") {
 			t.Errorf("missing Bearer auth, got %q", got)
 		}
-		if got := r.URL.Query().Get("client_version"); got == "" {
-			t.Errorf("missing client_version query param")
+		if got := r.URL.Query().Get("client_version"); got != modelsClientVersion {
+			t.Errorf("client_version = %q, want %q", got, modelsClientVersion)
 		}
 		if got := r.Header.Get("chatgpt-account-id"); got != "acct-123" {
 			t.Errorf("chatgpt-account-id = %q, want acct-123", got)
@@ -91,6 +91,7 @@ func probeServer(t *testing.T, fn func(model string) (int, string)) *httptest.Se
 
 func TestFetchModels_FiltersAndSortsByPriority(t *testing.T) {
 	srv := modelsServer(t, catalogBody(
+		remoteModel{Slug: "gpt-6.1-terra", DisplayName: "GPT-6.1-Terra", Visibility: "list", SupportedInAPI: true, Priority: 0},
 		remoteModel{Slug: "gpt-5.4", DisplayName: "GPT-5.4", Visibility: "list", SupportedInAPI: true, Priority: 16},
 		remoteModel{Slug: "gpt-5.6-sol", DisplayName: "GPT-5.6-Sol", Visibility: "list", SupportedInAPI: true, Priority: 1},
 		remoteModel{Slug: "gpt-5.6-sol-wm", DisplayName: "GPT-5.6-Sol-WM", Visibility: "hide", SupportedInAPI: false, Priority: 1},
@@ -104,6 +105,7 @@ func TestFetchModels_FiltersAndSortsByPriority(t *testing.T) {
 		t.Fatalf("FetchModels: %v", err)
 	}
 	want := []FetchedModel{
+		{Slug: "gpt-6.1-terra", DisplayName: "GPT-6.1-Terra"},
 		{Slug: "gpt-5.6-sol", DisplayName: "GPT-5.6-Sol"},
 		{Slug: "gpt-5.4", DisplayName: "GPT-5.4"},
 	}
@@ -187,6 +189,8 @@ func oneCandidateModelsServer(t *testing.T, slug string) *httptest.Server {
 func TestScanWithToken_HappyPath(t *testing.T) {
 	fastRetry(t)
 	catalog := modelsServer(t, catalogBody(
+		remoteModel{Slug: "gpt-6.2-terra", DisplayName: "GPT-6.2-Terra", Visibility: "list", SupportedInAPI: true, Priority: 1},
+		remoteModel{Slug: "gpt-6.1-luna", DisplayName: "GPT-6.1-Luna", Visibility: "list", SupportedInAPI: true, Priority: 2},
 		remoteModel{Slug: "gpt-5.5", DisplayName: "GPT-5.5", Visibility: "list", SupportedInAPI: true, Priority: 7},
 		remoteModel{Slug: "gpt-5.4", DisplayName: "GPT-5.4", Visibility: "list", SupportedInAPI: true, Priority: 16},
 	))
@@ -203,14 +207,14 @@ func TestScanWithToken_HappyPath(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ScanWithToken: %v", err)
 	}
-	if len(results) != 2 {
-		t.Fatalf("got %d results, want 2", len(results))
+	if len(results) != 4 {
+		t.Fatalf("got %d results, want 4", len(results))
 	}
-	if !results[0].OK || results[0].Name != "gpt-5.5" {
-		t.Errorf("results[0] = %+v", results[0])
-	}
-	if !results[1].OK || results[1].Name != "gpt-5.4" {
-		t.Errorf("results[1] = %+v", results[1])
+	want := []string{"gpt-6.2-terra", "gpt-6.1-luna", "gpt-5.5", "gpt-5.4"}
+	for i, model := range want {
+		if !results[i].OK || results[i].Name != model {
+			t.Errorf("results[%d] = %+v, want OK model %q", i, results[i], model)
+		}
 	}
 }
 

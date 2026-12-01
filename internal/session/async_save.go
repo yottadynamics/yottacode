@@ -80,7 +80,9 @@ func releaseQueue(q *saveQueue) {
 //
 // Pointer fields (Usage, Timestamp, LatencyMS, ...) are only ever replaced
 // wholesale, never written through, and Images/Citations are never modified
-// after the message is appended, so those are shared. Session-level slices and
+// after the message is appended, so those are shared. SystemMemoryFiles is
+// likewise immutable: prompt rewrites replace the slice (or clone it before
+// shifting its spans). Session-level slices and
 // maps are cloned.
 func (s *Session) Snapshot() *Session {
 	c := *s

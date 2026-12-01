@@ -40,10 +40,10 @@ const ModelsEndpoint = "https://chatgpt.com/backend-api/codex/models"
 
 // modelsClientVersion is sent as the `client_version` query parameter
 // the backend uses to gate newer models behind a minimum Codex CLI
-// release. Bump this if a model visible in the real Codex CLI's
-// picker stops appearing in FetchModels' results — that means OpenAI
-// raised a model's minimum required client version past this string.
-const modelsClientVersion = "0.147.0"
+// release. Keep this aligned with a recent upstream Codex release: an older
+// value can make the catalog silently omit entire future GPT generations
+// before yottacode gets a chance to probe account access.
+const modelsClientVersion = "0.172.0"
 
 // ErrNoModelsAvailable is returned by Scan / ScanAndPersist when the
 // scan ran end-to-end but every candidate was rejected. Distinct from
