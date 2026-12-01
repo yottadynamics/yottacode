@@ -27,15 +27,16 @@ import (
 func newSessionsCmd(opts *cli.ChatOptions) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "sessions",
-		Short: "Inspect, resume, rename, or export saved sessions",
+		Short: "Inspect, resume, rename, export, or prune saved sessions",
 		Long: `Sessions wraps the four actions the in-TUI /sessions picker exposes
 into non-interactive cobra subcommands so they can be scripted or
-called from CI.
+called from CI, plus prune for freeing disk space.
 
   list     list saved sessions (newest first), optionally as JSON
   resume   launch the TUI on a saved session
   rename   set the friendly name on a saved session
-  export   write a saved session to disk as Markdown or JSONL`,
+  export   write a saved session to disk as Markdown or JSONL
+  prune    delete old sessions and snapshots (dry run unless --yes)`,
 		Args: cobra.NoArgs,
 	}
 	cmd.AddCommand(
@@ -43,8 +44,137 @@ called from CI.
 		newSessionsResumeCmd(opts),
 		newSessionsRenameCmd(),
 		newSessionsExportCmd(),
+		newSessionsPruneCmd(),
 	)
 	return cmd
+}
+
+// parseAge parses --older-than: a Go duration ("72h") or a whole number of
+// days/weeks ("90d", "12w"), which time.ParseDuration lacks.
+func parseAge(s string) (time.Duration, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0, errors.New("--older-than is required (e.g. 90d)")
+	}
+	for suffix, unit := range map[string]time.Duration{"d": 24 * time.Hour, "w": 7 * 24 * time.Hour} {
+		if n, ok := strings.CutSuffix(s, suffix); ok {
+			var v int
+			if _, err := fmt.Sscanf(n, "%d", &v); err != nil || fmt.Sprint(v) != n || v <= 0 {
+				return 0, fmt.Errorf("invalid age %q: want a positive whole number before %q", s, suffix)
+			}
+			return time.Duration(v) * unit, nil
+		}
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil {
+		return 0, fmt.Errorf("invalid age %q: use e.g. 90d, 12w or 72h", s)
+	}
+	return d, nil
+}
+
+// pruneListLimit caps how many candidate rows a dry run prints; the summary
+// line always covers the full set.
+const pruneListLimit = 50
+
+// newSessionsPruneCmd deletes old session files and pre-summary snapshots.
+// It is deliberately explicit: nothing is ever deleted automatically, the
+// default is a dry run, and deletion needs --yes.
+func newSessionsPruneCmd() *cobra.Command {
+	var (
+		olderThan     string
+		snapshotsOnly bool
+		includeNamed  bool
+		yes           bool
+	)
+	cmd := &cobra.Command{
+		Use:   "prune --older-than <age>",
+		Short: "Delete old saved sessions and snapshots (dry run unless --yes)",
+		Long: `Prune removes saved sessions, and the pre-summary snapshots written by
+/summarize, that have not been saved to for at least --older-than
+(e.g. 90d, 12w, 72h; minimum 24h). Age is the file's last-modified time, so
+anything you touched recently is safe.
+
+It never deletes anything unless you pass --yes; without it, prune prints
+what it would remove and how much space that frees.
+
+Sessions you gave a name (rename) are kept, along with their snapshots, unless
+you pass --include-named. Use --snapshots-only to leave sessions alone and
+remove only old snapshots.
+
+A snapshot can be the only surviving copy of a session's pre-compaction
+history: deleted files are not recoverable. Review the dry run first.`,
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			age, err := parseAge(olderThan)
+			if err != nil {
+				return err
+			}
+			plan, err := session.PrunePlan(session.PruneOptions{
+				OlderThan:     age,
+				SnapshotsOnly: snapshotsOnly,
+				IncludeNamed:  includeNamed,
+			})
+			if err != nil {
+				return err
+			}
+			out := cmd.OutOrStdout()
+			shown := plan.Items
+			if len(shown) > pruneListLimit {
+				shown = shown[:pruneListLimit]
+			}
+			for _, it := range shown {
+				fmt.Fprintf(out, "%-8s %s\t%s\t%s\n", it.Kind, it.ID, it.ModTime.Format("2006-01-02"), formatBytes(it.Size))
+			}
+			if extra := len(plan.Items) - len(shown); extra > 0 {
+				fmt.Fprintf(out, "… and %d more\n", extra)
+			}
+			if plan.KeptNamed > 0 {
+				fmt.Fprintf(out, "kept %d named file(s); pass --include-named to include them\n", plan.KeptNamed)
+			}
+			if plan.KeptUnreadable > 0 {
+				fmt.Fprintf(out, "kept %d file(s) whose session could not be read (name unknown); pass --include-named to include them\n", plan.KeptUnreadable)
+			}
+			if len(plan.Items) == 0 {
+				fmt.Fprintf(out, "nothing older than %s to prune\n", olderThan)
+				return nil
+			}
+			if !yes {
+				fmt.Fprintf(out, "dry run: would delete %d file(s), freeing %s. Re-run with --yes to delete.\n", len(plan.Items), formatBytes(plan.TotalBytes))
+				return nil
+			}
+			res := session.PruneApply(plan)
+			fmt.Fprintf(out, "deleted %d file(s), freed %s\n", res.Removed, formatBytes(res.FreedBytes))
+			if res.SkippedFresh > 0 {
+				fmt.Fprintf(out, "skipped %d file(s) modified since the scan\n", res.SkippedFresh)
+			}
+			if len(res.Errors) > 0 {
+				for _, e := range res.Errors {
+					fmt.Fprintln(cmd.ErrOrStderr(), "error:", e)
+				}
+				return fmt.Errorf("%d file(s) could not be deleted", len(res.Errors))
+			}
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&olderThan, "older-than", "", "Minimum age since last save, e.g. 90d, 12w, 72h (required, min 24h)")
+	cmd.Flags().BoolVar(&snapshotsOnly, "snapshots-only", false, "Only remove old pre-summary snapshots, leave sessions alone")
+	cmd.Flags().BoolVar(&includeNamed, "include-named", false, "Also remove sessions you renamed, and their snapshots")
+	cmd.Flags().BoolVar(&yes, "yes", false, "Actually delete (default is a dry run)")
+	return cmd
+}
+
+func formatBytes(n int64) string {
+	const unit = 1024
+	if n < unit {
+		return fmt.Sprintf("%d B", n)
+	}
+	div, exp := int64(unit), 0
+	for m := n / unit; m >= unit; m /= unit {
+		div *= unit
+		exp++
+	}
+	// int64 tops out below 8 EiB, so six units (K..E) always cover it.
+	return fmt.Sprintf("%.1f %ciB", float64(n)/float64(div), "KMGTPE"[exp])
 }
 
 // newSessionsListCmd prints metadata for every saved session,

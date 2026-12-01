@@ -115,6 +115,23 @@ The first JSONL line is a `type: "session"` header with `schema_version: 1`; inc
 
 Line order is stable but not globally chronological: the file writes the session header, then compaction records, then message/tool events, then a final `type: "session_summary"` aggregate. Sort event lines by `ts` if you need a strict timeline across compactions and messages.
 
+## Free disk space with prune
+
+Sessions and the pre-summary snapshots written by `/summarize` are never deleted automatically, so `~/.yottacode/sessions/` grows over time. `prune` removes old ones on request:
+
+```bash
+yottacode sessions prune --older-than 90d                  # dry run (default)
+yottacode sessions prune --older-than 90d --yes            # delete
+yottacode sessions prune --older-than 90d --snapshots-only --yes
+yottacode sessions prune --older-than 90d --include-named --yes
+```
+
+- `--older-than` takes `90d`, `12w`, or a Go duration such as `72h`, with a 24-hour minimum. Age is the file's last-modified time, so anything saved recently is safe.
+- Without `--yes` it only prints what it would delete and how much space that frees.
+- Sessions you named with `rename`, and their snapshots, are kept unless you pass `--include-named`. Sessions that cannot be read or parsed (for example a corrupted file) are kept too, because their name is unknown; the dry run reports how many, and `--include-named` includes them.
+- `--snapshots-only` leaves sessions alone. A snapshot can be the only surviving copy of a session's history from before it was compacted, so review the dry run first; deleted files cannot be recovered.
+- Recall-index entries for deleted sessions are dropped the next time the TUI starts. Checkpoints are separate and expire on their own 30-day schedule.
+
 ## Search sessions with recall
 
 ```text

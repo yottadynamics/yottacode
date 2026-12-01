@@ -2,11 +2,81 @@ package agent
 
 import (
 	"context"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/yottadynamics/yottacode/internal/adapter"
 )
+
+// The per-iteration addenda churn (the plan body changes on every plan edit)
+// while the base system prompt is static and carries the provider cache
+// breakpoint, so they must follow the leading system message(s), never precede
+// them — and must stay out of persisted history.
+func TestAddenda_PlacedAfterLeadingSystemAndNotPersisted(t *testing.T) {
+	cap := &capturingStreamer{turn: []adapter.StreamEvent{sseToken("ok"), sseDone("ok")}}
+	lc := &LoopControlState{}
+	lc.SetContext("loop-ctx")
+	lc.SetTurnActive(true)
+	plan := &PlanModeState{PlanFile: filepath.Join(t.TempDir(), "plan.md")}
+	plan.Active.Store(true)
+	reg := NewRegistry()
+	reg.Register(&LoopControlTool{State: lc})
+	cfg := LoopConfig{Adapter: cap, Registry: reg, MaxIterations: 2, LoopControl: lc, PlanMode: plan}
+	hist := []adapter.Message{
+		{Role: adapter.RoleSystem, Content: "BASE-SYSTEM"},
+		{Role: adapter.RoleUser, Content: "task"},
+	}
+	if _, err := runTurnSync(t, context.Background(), cfg, &hist, nil); err != nil {
+		t.Fatalf("Turn: %v", err)
+	}
+	got := cap.calls[0].messages
+	if len(got) < 4 {
+		t.Fatalf("want system+loop+plan+user, got %+v", got)
+	}
+	if got[0].Content != "BASE-SYSTEM" {
+		t.Fatalf("base system prompt must stay first; got %q", got[0].Content)
+	}
+	if !strings.Contains(got[1].Content, "recurring /loop") || !strings.Contains(got[2].Content, "PLAN MODE") {
+		t.Errorf("want loop then plan addendum at [1],[2]; got %q / %q", got[1].Content, got[2].Content)
+	}
+	if got[3].Role != adapter.RoleUser {
+		t.Errorf("user message should follow the addenda, got role %s", got[3].Role)
+	}
+	for _, m := range hist {
+		if strings.Contains(m.Content, "PLAN MODE") || strings.Contains(m.Content, "recurring /loop") {
+			t.Errorf("addendum leaked into persisted history: %q", m.Content)
+		}
+	}
+}
+
+func TestInsertAfterLeadingSystem(t *testing.T) {
+	sys := adapter.Message{Role: adapter.RoleSystem, Content: "s"}
+	usr := adapter.Message{Role: adapter.RoleUser, Content: "u"}
+	add := adapter.Message{Role: adapter.RoleSystem, Content: "a"}
+	if got := insertAfterLeadingSystem([]adapter.Message{usr}, nil); len(got) != 1 {
+		t.Errorf("no extras must return history unchanged")
+	}
+	for name, tc := range map[string]struct {
+		in   []adapter.Message
+		want string
+	}{
+		"empty history": {nil, "a"},
+		"no system":     {[]adapter.Message{usr}, "au"},
+		"one system":    {[]adapter.Message{sys, usr}, "sau"},
+		"two system":    {[]adapter.Message{sys, sys, usr}, "ssau"},
+		"system only":   {[]adapter.Message{sys}, "sa"},
+		"later system":  {[]adapter.Message{usr, sys}, "aus"},
+	} {
+		var b strings.Builder
+		for _, m := range insertAfterLeadingSystem(tc.in, []adapter.Message{add}) {
+			b.WriteString(m.Content)
+		}
+		if b.String() != tc.want {
+			t.Errorf("%s: got %q want %q", name, b.String(), tc.want)
+		}
+	}
+}
 
 func TestLoopControl_HiddenOutsideLoopTurn(t *testing.T) {
 	// Not a loop turn: filter hides loop_control, and a stray call refuses.

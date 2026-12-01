@@ -12,8 +12,38 @@ worktree-dispatcher-ga
 
 - TUI mouse input is now wheel-only: transcript, memory browse, and long ordinary approval previews remain scrollable while all controls stay keyboard-driven.
 
+### Added
+
+- **`yottacode sessions prune --older-than <age>`** removes old saved sessions and
+  `/summarize` snapshots, which were never cleaned up. It is a dry run unless you
+  pass `--yes`, judges age by last-modified time, keeps sessions you named (and their
+  snapshots) and anything it cannot parse unless `--include-named`, and re-checks each
+  file just before deleting.
+  `--snapshots-only` leaves sessions alone. See `docs/sessions.md`.
+
 ### Fixed
 
+- **Subagents can no longer hang on `enter_worktree` / `exit_worktree`.** A child
+  shares the parent's cwd lock, which the parent's `Agent` call holds until the
+  child returns, so a child worktree swap waited forever (and would have moved the
+  parent's cwd). Those two tools are no longer offered to subagents.
+- **Gemini requests now retry transient failures.** `429`, `500`, `502`, `503`, `504`
+  and dropped connections are retried twice with backoff before any output streams,
+  honouring `Retry-After` / Gemini's retry hint when it is 30s or less. Longer quota
+  waits and other errors still surface immediately. Previously any of these ended the
+  turn on the first failure.
+- **A silent model stream no longer hangs a turn forever.** If a provider keeps the
+  connection open but sends nothing for 10 minutes, the request is cancelled and the
+  turn ends with a clear `model stream stalled` error (resend to retry). Applies to
+  the main loop and subagents. Tune or disable with `YOTTACODE_STREAM_IDLE_TIMEOUT`
+  (a Go duration, or `off`); see `docs/troubleshooting.md`.
+- **Plan-mode and `/loop` addenda no longer sit ahead of the system prompt.** They
+  are now inserted right after the leading system message(s), so an edit to the
+  plan file (which changes the addendum) no longer invalidates the cached static
+  system prompt behind it.
+- **`run_bash` keeps the end of large output.** Each stream is now capped at
+  64 KiB (was 256 KiB) as first 16 KiB + last 48 KiB with an omitted-bytes marker,
+  instead of the first 256 KiB only, so trailing build/test errors reach the model.
 - **Document tools hardening ahead of GA confidence.** `read_document` on
   `.xlsx` now caps total decompressed size (20x the read cap) instead of only
   gating the compressed file size, so a zip bomb errors rather than exhausting

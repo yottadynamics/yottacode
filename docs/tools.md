@@ -2036,7 +2036,9 @@ Run a shell command via `/bin/sh -c` in the session's cwd.
 | `notify_on_complete` | boolean | `false` | Background only: re-prompt the model with the exit code and output tail when the job exits. Setting it on a foreground call is an error |
 
 Always prompts for approval. Output is `exit=<code>\n--- stdout ---\n…\n--- stderr ---\n…`,
-each stream capped at 256 KiB; truncation is announced in the result.
+each stream capped at 64 KiB. A stream over the cap keeps its first 16 KiB and last 48 KiB
+(build and test failures print last) and announces `[output truncated: N bytes omitted]`
+between them.
 
 ### Foreground timeout
 

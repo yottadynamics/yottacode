@@ -91,18 +91,18 @@ func (g *geminiAdapter) ChatStream(ctx context.Context, messages []Message, tool
 
 		url := fmt.Sprintf("%s/v1beta/models/%s:streamGenerateContent?alt=sse",
 			g.baseURL, g.model)
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(reqBody))
-		if err != nil {
-			out <- StreamEvent{Kind: EventErr, Err: fmt.Errorf("gemini: build request: %w", err)}
-			return
-		}
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Accept", "text/event-stream")
-		if g.apiKey != "" {
-			req.Header.Set(geminiAPIKeyHeader, g.apiKey)
-		}
-
-		resp, err := g.httpClient.Do(req)
+		resp, err := g.doWithRetry(ctx, func() (*http.Request, error) {
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(reqBody))
+			if err != nil {
+				return nil, fmt.Errorf("gemini: build request: %w", err)
+			}
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Accept", "text/event-stream")
+			if g.apiKey != "" {
+				req.Header.Set(geminiAPIKeyHeader, g.apiKey)
+			}
+			return req, nil
+		})
 		if err != nil {
 			out <- StreamEvent{Kind: EventErr, Err: fmt.Errorf("gemini: do request: %w", err)}
 			return
