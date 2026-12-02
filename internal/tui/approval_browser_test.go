@@ -30,7 +30,7 @@ func TestApprovalModal_BrowserInspectOffersSessionAlwaysNever(t *testing.T) {
 	if !m.approvalDenyAlwaysOK || m.approvalDerivedDenyRule != "Browser(inspect)" {
 		t.Fatalf("deny side = (%t, %q), want (true, Browser(inspect))", m.approvalDenyAlwaysOK, m.approvalDerivedDenyRule)
 	}
-	grid := ansi.Strip(approvalHotkeyGrid(m.approvalAllowAlwaysOK, m.approvalDerivedRule, m.approvalDenyAlwaysOK, m.approvalDerivedDenyRule))
+	grid := ansi.Strip(renderApprovalModal(m))
 	for _, want := range []string{
 		"[Y]", "allow once",
 		"[N]", "reject",
@@ -85,7 +85,7 @@ func TestApprovalModal_BrowserUploadOffersOnlyNever(t *testing.T) {
 	if !m.approvalDenyAlwaysOK || m.approvalDerivedDenyRule != "Browser(upload)" {
 		t.Fatalf("deny side = (%t, %q), want (true, Browser(upload))", m.approvalDenyAlwaysOK, m.approvalDerivedDenyRule)
 	}
-	grid := ansi.Strip(approvalHotkeyGrid(m.approvalAllowAlwaysOK, m.approvalDerivedRule, m.approvalDenyAlwaysOK, m.approvalDerivedDenyRule))
+	grid := ansi.Strip(renderApprovalModal(m))
 	if strings.Contains(grid, "[S]") || strings.Contains(grid, "[A]") {
 		t.Errorf("upload modal must not advertise [S]/[A]; got:\n%s", grid)
 	}

@@ -69,13 +69,21 @@ func hardWrapLabeled(s string, capW int) []string {
 //
 // leftLabel/rightLabel arrive pre-styled and pre-bracketed with their
 // own leading/trailing space. bodyLines are the interior rows, also
-// pre-styled/pre-indented — this function only measures, pads, and
-// frames them; wrapping long lines is the caller's job via
+// pre-styled/pre-indented — this function measures, pads, and frames them,
+// clipping any overflow as a last resort; wrapping is the caller's job via
 // hardWrapLabeled before calling in. capW re-clamps the measured inner
 // width so a very long label (long tool name, long language count)
 // can't stretch the box past the same budget the body was wrapped to;
 // pass 0 to skip clamping.
 func renderLabeledBox(leftLabel, rightLabel string, bodyLines []string, capW int, borderColor compat.AdaptiveColor) string {
+	return renderLabeledBoxFooter(leftLabel, rightLabel, "", bodyLines, capW, borderColor)
+}
+
+// renderLabeledBoxFooter is renderLabeledBox with an optional label embedded
+// in the right end of the bottom border (a scroll position, for example).
+// footer arrives pre-styled with its own leading/trailing space; "" draws the
+// plain bottom border.
+func renderLabeledBoxFooter(leftLabel, rightLabel, footer string, bodyLines []string, capW int, borderColor compat.AdaptiveColor) string {
 	innerW := 0
 	for _, line := range bodyLines {
 		if w := ansi.StringWidth(line); w > innerW {
@@ -83,16 +91,30 @@ func renderLabeledBox(leftLabel, rightLabel string, bodyLines []string, capW int
 		}
 	}
 	innerW = max(innerW, ansi.StringWidth(leftLabel)+ansi.StringWidth(rightLabel)+2)
+	innerW = max(innerW, ansi.StringWidth(footer)+2)
 	if capW > 0 && innerW > capW {
 		innerW = capW
 	}
+
+	return renderLabeledBoxAtWidth(leftLabel, rightLabel, footer, bodyLines, innerW, borderColor)
+}
+
+// renderLabeledBoxAtWidth frames rows at an exact inner width, even when the
+// current window onto a scrollable body contains only short lines.
+func renderLabeledBoxAtWidth(leftLabel, rightLabel, footer string, bodyLines []string, innerW int, borderColor compat.AdaptiveColor) string {
+	// Leave a divider between the labels. The primary title takes priority
+	// when both labels won't fit; a cramped footer is clipped separately.
+	leftLabel = ansi.Truncate(leftLabel, innerW-1, "…")
+	rightW := innerW - 1 - ansi.StringWidth(leftLabel)
+	rightLabel = ansi.Truncate(rightLabel, rightW, "…")
+	footer = ansi.Truncate(footer, innerW, "…")
 
 	border := lipgloss.NewStyle().Foreground(borderColor)
 	// Top width = "┌─" + leftLabel + ─×fill + rightLabel + "─┐" =
 	// leftW + rightW + fill + 4. Body/bottom rows are innerW + 4. So
 	// fill = innerW - leftW - rightW keeps the top border flush with
 	// the right edge of the box.
-	fill := max(innerW-ansi.StringWidth(leftLabel)-ansi.StringWidth(rightLabel), 1)
+	fill := innerW - ansi.StringWidth(leftLabel) - ansi.StringWidth(rightLabel)
 	top := border.Render("┌─") + leftLabel +
 		border.Render(strings.Repeat("─", fill)) +
 		rightLabel + border.Render("─┐")
@@ -101,9 +123,15 @@ func renderLabeledBox(leftLabel, rightLabel string, bodyLines []string, capW int
 	sideR := border.Render(" │")
 	rows := []string{top}
 	for _, line := range bodyLines {
-		pad := max(innerW-ansi.StringWidth(line), 0)
+		line = ansi.Truncate(line, innerW, "")
+		pad := innerW - ansi.StringWidth(line)
 		rows = append(rows, sideL+line+strings.Repeat(" ", pad)+sideR)
 	}
-	rows = append(rows, border.Render("└"+strings.Repeat("─", innerW+2)+"┘"))
+	if footer == "" {
+		rows = append(rows, border.Render("└"+strings.Repeat("─", innerW+2)+"┘"))
+	} else {
+		fill := max(innerW+1-ansi.StringWidth(footer), 1)
+		rows = append(rows, border.Render("└"+strings.Repeat("─", fill))+footer+border.Render("─┘"))
+	}
 	return strings.Join(rows, "\n")
 }

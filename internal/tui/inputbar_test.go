@@ -167,10 +167,62 @@ func TestKeyHints_ApprovalFocus(t *testing.T) {
 	m.approvalAllowAlwaysOK = true
 	m.approvalDenyAlwaysOK = true
 	plain := stripANSI(m.renderKeyHintRow())
-	for _, want := range []string{"Y: approve", "N: reject", "S: session", "A: always", "D: never", "Enter: queue"} {
+	for _, want := range []string{"←/→: select", "Esc: reject"} {
 		if !strings.Contains(plain, want) {
 			t.Fatalf("approval key hints missing %q: %q", want, plain)
 		}
+	}
+	// The card already lists the hotkeys; the footer must not repeat them.
+	for _, dup := range []string{"Y: approve", "N: reject", "S: session", "A: always", "D: never"} {
+		if strings.Contains(plain, dup) {
+			t.Fatalf("approval key hints repeat the card's %q: %q", dup, plain)
+		}
+	}
+	m.approvalCursor = 1
+	if plain = stripANSI(m.renderKeyHintRow()); !strings.Contains(plain, "Enter: confirm") {
+		t.Fatalf("a highlighted choice should make Enter confirm it: %q", plain)
+	}
+}
+
+func TestKeyHints_EnterPlanModeApproval(t *testing.T) {
+	m, planMode := newPlanModeTestModel(t)
+	installFakeTurn(t, &m)
+	m.decisions = make(chan agent.Decision, 1)
+	m, _ = applyMsg(m, agentEventMsg{ev: agent.ApprovalNeeded{ToolName: "enter_plan_mode", ArgsJSON: `{}`}})
+	checkHint := func(want string) {
+		t.Helper()
+		got := stripANSI(m.renderKeyHintRow())
+		if !strings.Contains(got, want) || strings.Contains(got, "←/→: select") {
+			t.Fatalf("plan entry hints = %q, want %q and no arrow selection", got, want)
+		}
+	}
+	checkHint("Enter: enter plan mode")
+	m.textInput.SetValue("follow up")
+	checkHint("Enter: queue")
+	m, _ = applyMsg(m, tea.KeyPressMsg{Code: tea.KeyEnter})
+	if len(m.decisions) != 0 || planMode.IsActive() || !m.awaitingApproval {
+		t.Fatal("draft Enter must not enter plan mode")
+	}
+	select {
+	case got := <-m.userMsgCh:
+		if got.Content != "follow up" {
+			t.Fatalf("queued %q, want follow up", got.Content)
+		}
+	default:
+		t.Fatal("draft was not queued")
+	}
+	checkHint("Enter: enter plan mode")
+	m, _ = applyMsg(m, tea.KeyPressMsg{Code: tea.KeyEnter})
+	if !planMode.IsActive() || m.awaitingApproval {
+		t.Fatal("empty Enter should enter plan mode")
+	}
+	select {
+	case got := <-m.decisions:
+		if got != agent.AllowOnce {
+			t.Fatalf("sent %v, want AllowOnce", got)
+		}
+	default:
+		t.Fatal("empty Enter sent no decision")
 	}
 }
 

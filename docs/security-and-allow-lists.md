@@ -435,7 +435,27 @@ Rules support `allow`, `ask`, and `deny` policy. Explicit deny rules still apply
 
 The TUI captures only the mouse wheel for transcript, memory-browse, and long ordinary approval-preview scrolling; all controls remain keyboard-only.
 
-When an approval modal appears, use the keyboard: press **`Y`** to approve once, **`S`** to allow for the rest of this session, **`A`** to save a derived *allow* rule, **`N`** to reject, or **`D`** to save a derived *deny* rule into `permissions.local.json`. Mouse input cannot activate approval actions; only a long ordinary preview responds to the wheel. Every always/never/session path shows the exact rule before it takes effect.
+When an ordinary tool approval appears, press **`Y`** to approve once, **`N`** or **Esc** to reject, **`S`** to allow for the rest of the session, **`A`** to save a derived allow rule, or **`D`** to save a derived deny rule into `permissions.local.json`. **←/→** (or **↑/↓** when the preview doesn't scroll) move the `❯` highlight among visible choices. **Enter** confirms a highlighted choice only when there is no draft. If you've typed a follow-up, Enter queues it and clears the highlight without deciding. With neither a draft nor a highlight, Enter does nothing. The separate `enter_plan_mode` prompt uses **Enter** as **`Y`** when there is no draft; with a draft it queues the follow-up instead.
+
+If the card is too small to show the persistent choices and their rules, **`S`/`A`/`D` are disabled** until you resize. A selection that disappears on resize stays cleared when you grow the terminal again. At very small sizes, use the displayed one-time hotkeys directly.
+
+On a long preview, **↑/↓**, **PgUp/PgDn**, **Home/End**, and the mouse wheel scroll the details without moving or resizing the card; the position appears in the bottom border. Mouse input cannot activate approval actions. The border is red when any shell segment is destructive. Sensitive-path warnings group related hits but keep every matched store name in the scrollable preview.
+
+The ordinary `run_bash` card shows the command first, then a **Rules** block (omitted when there are no rules to show; tabs appear as `\t` and literal backslashes as `\\`), a separator, and the available actions:
+
+```text
+Rules
+[S] [A]   Bash(git *), Bash(ls *)
+[D]   Bash(git *)
+────────────────────────────────
+[Y] Run once
+[N] Reject once
+[S] Allow this session
+[A] Always allow in project
+[D] Always deny in project
+```
+
+For example, `git status && ls` derives an allow rule for each segment verb but a deny rule only for the leading verb. **Run once** and **Reject once** do not change policy.
 
 `[S]` session and `[A]` always derive the identical pattern and share the same suppression rules (see below) — the only difference is where the rule lives. `[A]` appends it to `permissions.local.json`, so it survives restarts and is visible to `/permissions`. `[S]` keeps it in memory only, for the rest of the current process: nothing is written to disk, so it can't outlive the session, leak into a teammate's checkout, or need cleaning up later. Use `[S]` for a rule you only want for this one exploratory session; use `[A]` for one you'd make again next time.
 

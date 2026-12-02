@@ -802,8 +802,13 @@ type Model struct {
 	approvalTool     string
 	approvalPreview  string
 	approvalArgs     string
+	approvalWrapped  *approvalPreviewCache
+	approvalControls *approvalControlsCache
 
 	approvalScrollOffset int
+	// approvalCursor is the arrow-key selection in the decision block, 1-based
+	// into the visible decision list; 0 means nothing is highlighted.
+	approvalCursor int
 	// approvalAllowAlwaysOK gates the [a]lways-allow keypress. Set
 	// true when DeriveAllowRule can produce a sensible pattern from
 	// this call; false for compound shell commands and other shapes
@@ -1401,7 +1406,10 @@ func (m *Model) clearPendingDecisionUI() {
 	m.approvalTool = ""
 	m.approvalPreview = ""
 	m.approvalArgs = ""
+	m.approvalWrapped = nil
+	m.approvalControls = nil
 	m.approvalScrollOffset = 0
+	m.approvalCursor = 0
 	m.approvalAllowAlwaysOK = false
 	m.approvalDerivedRule = ""
 	m.approvalDenyAlwaysOK = false
@@ -1620,6 +1628,13 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.width = msg.Width // terminal too narrow; bypass the margin
 		}
 		m.height = msg.Height
+		if m.ordinaryApproval() {
+			lay := m.approvalLayout()
+			if lay.selected(m.approvalCursor) == "" {
+				m.approvalCursor = 0
+			}
+			m.approvalScrollOffset = min(m.approvalScrollOffset, lay.maxScrollOffset())
+		}
 		m.recomputeMemoryBrowseWindow()
 		m.md = newMarkdownRenderer(msg.Width - 4)
 		m.textInput.SetWidth(liveContentWidth(msg.Width))
@@ -1869,6 +1884,14 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m.activateWelcomeCursor()
 			}
 		}
+		// Ordinary approval detail gets first claim on its scrolling keys.
+		if m.ordinaryApproval() {
+			var scrolled bool
+			m, scrolled = m.updateApprovalScroll(msg)
+			if scrolled {
+				return m, nil
+			}
+		}
 		// Transcript scrolling. Alt-screen mode owns
 		// the whole frame (no native terminal scrollback to fall back on),
 		// so PgUp/PgDn/Ctrl+Home/Ctrl+End are the only way to read back
@@ -1878,7 +1901,8 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// no real benefit, since PgUp/PgDn is already the idiomatic
 		// scrollback gesture. Skipped while the dock has focus so its own
 		// up/down/enter navigation isn't shadowed.
-		if !m.dockFocused {
+		if !m.dockFocused && (msg.Code == tea.KeyPgUp || msg.Code == tea.KeyPgDown ||
+			msg.Mod == tea.ModCtrl && (msg.Code == tea.KeyHome || msg.Code == tea.KeyEnd)) {
 			// Re-measure before moving: footer height can change between
 			// ticks (streaming rows, banners, dock), and PageUp/PageDown need
 			// current viewport dimensions because alt-screen has no native
@@ -1916,7 +1940,7 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.dockFocused = false
 			m.dockCursor = 0
 		}
-		if m.dockFocused {
+		if m.dockFocused && !m.awaitingApproval {
 			return m.updateDockFocus(msg)
 		}
 		if !m.awaitingApproval && !m.awaitingPathTrust && !m.awaitingQuestion && msg.Code == tea.KeyTab && msg.Mod == 0 && !m.paletteOpen && !m.filePaletteOpen && m.hasRunningSubagents() {
@@ -2260,10 +2284,8 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if m.awaitingApproval {
-			if scrolled, ok := m.updateApprovalScroll(msg); ok {
-				return scrolled, nil
-			}
 			if queued, ok := m.queueInputDuringDecision(msg, "after approval"); ok {
+				queued.approvalCursor = 0
 				return queued, nil
 			}
 			// exit_plan_mode is a different shape of approval — its
@@ -2371,62 +2393,51 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 				return m, nil
 			}
-			answered := false
-			switch msg.String() {
-			case "y", "Y":
-				if !m.sendDecision(agent.AllowOnce) {
-					return m, nil
-				}
-				answered = true
-			case "s", "S":
-				if m.approvalAllowAlwaysOK {
-					rule := m.approvalDerivedRule
-					if !m.sendDecision(agent.AllowSession) {
-						return m, nil
-					}
-					answered = true
-					if rule != "" {
-						m.appendLine(approvalSessionToast(rule))
-					}
-				}
-			case "a", "A":
-				if m.approvalAllowAlwaysOK {
-					rule := m.approvalDerivedRule
-					if !m.sendDecision(agent.AllowAlways) {
-						return m, nil
-					}
-					answered = true
-					// Toast — keeps the modal itself focused on
-					// the immediate decision; the receipt of what
-					// got persisted lands in scrollback so the
-					// user can see exactly which rule was added.
-					if rule != "" {
-						m.appendLine(approvalToast(rule))
-					}
-				}
-			case "d", "D":
-				if m.approvalDenyAlwaysOK {
-					rule := m.approvalDerivedDenyRule
-					if !m.sendDecision(agent.DenyAlways) {
-						return m, nil
-					}
-					answered = true
-					// Receipt of the block that was just persisted, so
-					// the user sees exactly which deny rule was added.
-					if rule != "" {
-						m.appendLine(approvalDenyToast(rule))
-					}
-				}
-			case "n", "N", "esc":
-				if !m.sendDecision(agent.Deny) {
-					return m, nil
-				}
-				answered = true
+			lay := m.approvalDecisions()
+			if moved, ok := m.updateApprovalCursor(msg, lay); ok {
+				return moved, nil
 			}
-			if answered {
-				return m, m.finishDecisionUI()
+			key := strings.ToLower(msg.String())
+			if key == "enter" {
+				key = lay.selected(m.approvalCursor)
 			}
-			return m, nil
+			if key == "esc" {
+				key = "n"
+			}
+			if !lay.hasKey(key) {
+				return m, nil
+			}
+
+			var decision agent.Decision
+			var toast string
+			switch key {
+			case "y":
+				decision = agent.AllowOnce
+			case "n":
+				decision = agent.Deny
+			case "s":
+				decision = agent.AllowSession
+				if m.approvalDerivedRule != "" {
+					toast = approvalSessionToast(m.approvalDerivedRule)
+				}
+			case "a":
+				decision = agent.AllowAlways
+				if m.approvalDerivedRule != "" {
+					toast = approvalToast(m.approvalDerivedRule)
+				}
+			case "d":
+				decision = agent.DenyAlways
+				if m.approvalDerivedDenyRule != "" {
+					toast = approvalDenyToast(m.approvalDerivedDenyRule)
+				}
+			}
+			if !m.sendDecision(decision) {
+				return m, nil
+			}
+			if toast != "" {
+				m.appendLine(toast)
+			}
+			return m, m.finishDecisionUI()
 		}
 
 		if m.awaitingQuestion {
@@ -3211,10 +3222,8 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-// queueInputDuringDecision preserves a user's typed follow-up while a modal
-// decision owns Enter. Approval/path-trust shortcuts still take priority; any
-// other non-empty Enter queues the text so it cannot disappear silently behind
-// the focused decision UI.
+// queueInputDuringDecision gives a non-empty draft priority over Enter
+// shortcuts while a decision is pending. Explicit hotkeys still work.
 func (m Model) queueInputDuringDecision(msg tea.KeyPressMsg, label string) (Model, bool) {
 	if msg.String() != "enter" {
 		return m, false
@@ -3340,6 +3349,12 @@ func (m Model) viewString() string {
 	// layout — e.g. "?" for the cheatsheet works before the first message
 	// too.
 	if box, ok := m.activePopupBody(); ok {
+		if m.ordinaryApproval() {
+			// Clip the background, not the popup. On a short terminal the
+			// footer alone can be taller than the viewport, causing the
+			// terminal renderer to drop rows from the top of the approval.
+			background = lipgloss.NewStyle().MaxWidth(m.width).MaxHeight(m.height).Render(background)
+		}
 		return m.composePopup(background, box)
 	}
 	return background
@@ -3615,22 +3630,34 @@ func (m Model) contextualKeyHints() []string {
 			return []string{"←/→: question", "↑/↓: move", "Space: toggle", "1-9: toggle", "N: note", "S: skip", "Enter: next", "Esc: cancel"}
 		}
 		return []string{"←/→: question", "↑/↓: move", "Enter: select", "1-9: pick", "N: note", "S: skip", "Esc: cancel"}
-	case m.awaitingApproval && m.approvalTool == "exit_plan_mode":
-		return []string{"A: auto", "M: manual", "L: later", "K: keep planning"}
 	case m.awaitingApproval:
-		hints := []string{"Y: approve", "N: reject"}
-		if m.approvalAllowAlwaysOK {
-			hints = append(hints, "S: session", "A: always")
+		draft := strings.TrimSpace(m.textInput.Value()) != ""
+		switch m.approvalTool {
+		case "exit_plan_mode":
+			if draft {
+				return []string{"Enter: queue", "A: auto", "M: manual", "L: later", "K: keep planning"}
+			}
+			return []string{"Enter/A: auto", "M: manual", "L: later", "K: keep planning"}
+		case "enter_plan_mode":
+			if draft {
+				return []string{"Enter: queue", "Esc: decline"}
+			}
+			return []string{"Enter: enter plan mode", "Esc: decline"}
 		}
-		if m.approvalDenyAlwaysOK {
-			hints = append(hints, "D: never")
+		lay := m.approvalDecisions()
+		if lay.fallback {
+			if draft {
+				return []string{"Enter: queue"}
+			}
+			return nil
 		}
-		// Shortened from "Enter: queue text" (still used by the other
-		// hint rows) — the [S] addition above put this row within a
-		// couple of characters of an 80-col truncation; trimming the
-		// least essential hint's wording buys headroom instead of
-		// dropping a whole hotkey out of the row.
-		return append(hints, "Enter: queue")
+		if draft {
+			return []string{"Enter: queue", "←/→: select"}
+		}
+		if lay.selected(m.approvalCursor) != "" {
+			return []string{"Enter: confirm", "←/→: select", "Esc: reject"}
+		}
+		return []string{"←/→: select", "Esc: reject"}
 	case m.loopExitConfirmOpen:
 		return []string{"←/→: choose", "Enter: confirm", "Esc: stay"}
 	case m.worktreeExitConfirmOpen:
@@ -3783,6 +3810,9 @@ func (m Model) renderInputBox() string {
 func (m Model) renderInputFrame() string {
 	if m.width <= 0 {
 		return m.textInput.View()
+	}
+	if m.width < 5 {
+		return lipgloss.NewStyle().MaxWidth(m.width).Render(m.renderInputBox())
 	}
 	ruleStyle := lipgloss.NewStyle().Foreground(colorDim)
 	boxW := m.width
@@ -6240,7 +6270,10 @@ func (m Model) handleAgentEvent(ev agent.Event) (tea.Model, tea.Cmd) {
 		m.approvalTool = e.ToolName
 		m.approvalPreview = e.Preview
 		m.approvalArgs = e.ArgsJSON
+		m.approvalWrapped = nil
+		m.approvalControls = nil
 		m.approvalScrollOffset = 0
+		m.approvalCursor = 0
 		// Pre-derive the "always allow" pattern so the modal can show
 		// the user exactly what rule they'd be saving. Suppressed
 		// (approvalAllowAlwaysOK = false) for dangerous shell verbs and
@@ -6263,6 +6296,9 @@ func (m Model) handleAgentEvent(ev agent.Event) (tea.Model, tea.Cmd) {
 		} else {
 			m.approvalDenyAlwaysOK = false
 			m.approvalDerivedDenyRule = ""
+		}
+		if m.ordinaryApproval() {
+			m.approvalLayout() // prepare the first frame and subsequent scroll updates
 		}
 		// Don't queue another waitForEvent until the user answers; the
 		// approval keypress handler issues it.

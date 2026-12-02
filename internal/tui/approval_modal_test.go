@@ -20,9 +20,10 @@ func TestRenderApprovalModal_TinyWidthUsesFallbackCap(t *testing.T) {
 		m.awaitingApproval = true
 		m.approvalTool = "run_bash"
 		m.approvalArgs = `{"command":"echo hi"}`
-		if got := stripANSI(renderApprovalModal(m)); got != "[Y] allow once  [N] reject" {
+		if got := stripANSI(renderApprovalModal(m)); !strings.Contains(got, "Y") || !strings.Contains(got, "N") {
 			t.Fatalf("width %d fallback = %q", width, got)
 		}
+		assertApprovalBounds(t, m, renderApprovalModal(m))
 	}
 }
 
@@ -86,10 +87,10 @@ func TestRenderApprovalModal_BracketsFirstNoInlinePermissionsDetail(t *testing.T
 	m.approvalDerivedRule = "Bash(echo *)"
 
 	got := stripANSI(renderApprovalModal(m))
-	if !strings.Contains(got, "[Y]  allow once") || !strings.Contains(got, "[N]  reject") {
+	if !strings.Contains(got, "[Y] Run once") || !strings.Contains(got, "[N] Reject once") {
 		t.Errorf("hotkeys should clearly describe the primary decision: %q", got)
 	}
-	if !strings.Contains(got, "[A]  always") {
+	if !strings.Contains(got, "[A] Always allow in project") {
 		t.Errorf("always-allow action missing: %q", got)
 	}
 	if strings.Contains(got, "permissions.local.json") {
@@ -233,7 +234,7 @@ func TestRenderApprovalModal_VeryShortHeightKeepsDecisionVisible(t *testing.T) {
 		if lines := strings.Count(got, "\n") + 1; lines > height {
 			t.Fatalf("height %d rendered %d rows", height, lines)
 		}
-		if height <= 4 && !strings.Contains(got, "allow once") {
+		if height <= 4 && !strings.Contains(got, "Run once") {
 			t.Fatalf("height %d should retain the compact action labels: %q", height, got)
 		}
 	}
@@ -367,8 +368,8 @@ func TestRenderApprovalModal_TabIndentedContentAlignsRightBorder(t *testing.T) {
 	}
 }
 
-// The [D] never/block hint appears whenever a deny rule is derivable —
-// including for dangerous/compound commands where [A] always is
+// The [D] Always deny in project/block hint appears whenever a deny rule is derivable —
+// including for dangerous/compound commands where [A] Always allow in project is
 // suppressed. Mirrors the [A]-hint test above.
 func TestRenderApprovalModal_ShowsNeverHint(t *testing.T) {
 	m := newTestModel(t)
@@ -383,10 +384,10 @@ func TestRenderApprovalModal_ShowsNeverHint(t *testing.T) {
 	m.approvalDerivedDenyRule = "Bash(curl *)"
 
 	got := stripANSI(renderApprovalModal(m))
-	if !strings.Contains(got, "[D]  never") {
+	if !strings.Contains(got, "[D] Always deny in project") {
 		t.Errorf("never/block hint missing: %q", got)
 	}
-	if strings.Contains(got, "[A] always") {
+	if strings.Contains(got, "[A] Always allow in project") {
 		t.Errorf("allow-always should be suppressed for this compound command: %q", got)
 	}
 }
@@ -427,7 +428,7 @@ func TestRenderApprovalModal_MultiRuleRowsDoNotOverflow(t *testing.T) {
 				t.Errorf("width %d: rule %q appears whole %d times, want exactly 1 shared rule summary", width, rule, n)
 			}
 		}
-		if !strings.Contains(plain, "session") || !strings.Contains(plain, "always") {
+		if !strings.Contains(plain, "session") || !strings.Contains(plain, "Always allow in project") {
 			t.Errorf("width %d: scope actions should remain visible: %q", width, plain)
 		}
 	}
@@ -468,12 +469,19 @@ func TestTildeifyHomeInTextBoundaries(t *testing.T) {
 	}
 }
 
-func TestApprovalHotkeyRows_SeparatesPersistentChoices(t *testing.T) {
-	rows := approvalHotkeyRows(true, "Bash(go *)", true, "Bash(go *)")
-	if len(rows) < 4 || rows[2].hotkey != "" || rows[2].desc != "" {
-		t.Fatalf("expected a blank separator row after [N], got %+v", rows)
+func TestApprovalChoices_PersistentOnlyWhenAvailable(t *testing.T) {
+	if got := approvalChoices(false, false); len(got) != 2 || got[0].key != "y" || got[1].key != "n" {
+		t.Fatalf("one-time choices = %+v, want [y n]", got)
 	}
-	if got := approvalHotkeyRows(false, "", false, ""); len(got) != 2 {
-		t.Errorf("no persistent choices should add no separator, got %d rows", len(got))
+	got := approvalChoices(true, true)
+	keys := ""
+	for _, c := range got {
+		keys += c.key
+	}
+	if keys != "ynsad" {
+		t.Fatalf("all choices = %q, want ynsad", keys)
+	}
+	if got[1].persists || !got[2].persists {
+		t.Errorf("only [S]/[A]/[D] persist: %+v", got)
 	}
 }
