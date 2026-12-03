@@ -1131,7 +1131,8 @@ verbatim output. The tool never auto-retries, auto-stages, or amends.
 |---|---|---|
 | `message` | string | — |
 
-Always prompts for approval.
+Requires approval unless policy already decides the call. The TUI preview
+shows the full commit message as text, including any configured trailer.
 
 ## pr_context
 

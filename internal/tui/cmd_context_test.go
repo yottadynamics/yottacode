@@ -549,3 +549,24 @@ func TestContext_AttributesComposedMemoryAndFullCompactionFloor(t *testing.T) {
 		t.Fatalf("disk edits changed attribution before recomposition:\n%s", got)
 	}
 }
+
+// A report with only three logical lines can overflow once a path wraps.
+func TestContextReportWrappedPaging(t *testing.T) {
+	m := newTestModel(t)
+	m.width, m.height = 36, 8
+	m.contextReportBody = "Memory files\n" + strings.Repeat("long-path/", 30) + "\nesc to close"
+	last := m.contextReportMaxScrollOffset()
+	if last == 0 {
+		t.Fatal("wrapped path should enable scrolling")
+	}
+	for offset := 0; offset <= last; offset++ {
+		m.contextReportScrollOffset = offset
+		box := popupBox(m.windowedContextReportBody(), m.popupWidth())
+		if height := strings.Count(box, "\n") + 1; height > m.height {
+			t.Fatalf("offset %d: popup height %d exceeds %d", offset, height, m.height)
+		}
+		if offset == last && !strings.Contains(ansi.Strip(box), "esc to close") {
+			t.Fatal("final page is missing the dismiss hint")
+		}
+	}
+}

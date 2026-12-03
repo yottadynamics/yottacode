@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 
 	"github.com/yottadynamics/yottacode/internal/agent"
@@ -24,17 +25,21 @@ func newApprovalTestModel(t *testing.T, width, height int, command string) Model
 	return m
 }
 
-func TestApprovalModal_BorderColorFollowsRisk(t *testing.T) {
-	if got := approvalBorderColor(newApprovalTestModel(t, 80, 40, "go test ./...")); got != colorBrand {
-		t.Errorf("safe command border should use the theme brand colour")
-	}
-	if got := approvalBorderColor(newApprovalTestModel(t, 80, 40, "ls && rm -rf /var/log")); got != colorErr {
-		t.Errorf("destructive command border should be red")
-	}
-	m := newApprovalTestModel(t, 80, 40, "x")
-	m.approvalTool = "edit_file"
-	if got := approvalBorderColor(m); got != colorBrand {
-		t.Errorf("non-shell tools use the brand colour")
+func TestApprovalModal_DestructiveWarningWithBrandFrame(t *testing.T) {
+	brand := lipgloss.NewStyle().Foreground(colorBrand)
+	title := brand.Bold(true)
+	for _, command := range []string{"ls && rm -rf scratch", "echo ok\nrm -rf scratch; eval sample"} {
+		m := newApprovalTestModel(t, 80, 40, command)
+		got := renderApprovalModal(m)
+		for _, want := range []string{brand.Render("┌─"), title.Render("Approval needed"),
+			brand.Render(strings.Repeat("─", m.width-4)), "⚠ DESTRUCTIVE: rm with -r/-f"} {
+			if !strings.Contains(got, want) {
+				t.Errorf("missing %q:\n%s", want, got)
+			}
+		}
+		if strings.Contains(command, "\n") && !strings.Contains(got, "⚠ eval") {
+			t.Errorf("the script should keep both reasons on the same line:\n%s", got)
+		}
 	}
 }
 
@@ -60,7 +65,7 @@ func TestApprovalModal_OmitsEmptyRulesBlock(t *testing.T) {
 	m := newApprovalTestModel(t, 100, 40, "go test ./...")
 	m.approvalDerivedRule = "Bash(go *)" // a stale or gated rule is not visible
 	rows := strings.Split(stripANSI(renderApprovalModal(m)), "\n")
-	if len(rows) != 6 || strings.Contains(strings.Join(rows, "\n"), "Rules") {
+	if len(rows) != 8 || strings.Contains(strings.Join(rows, "\n"), "Project rule") {
 		t.Fatalf("expected borders, command, separator and two one-time choices, got %q", rows)
 	}
 }
@@ -113,14 +118,14 @@ func TestApprovalModal_ScrollHintLivesInBottomBorder(t *testing.T) {
 	}
 }
 
-func TestApprovalModal_ShortCallHasNoBlankPadding(t *testing.T) {
+func TestApprovalModal_ShortCallHasOnlyIntentionalSpacing(t *testing.T) {
 	m := newApprovalTestModel(t, 100, 50, "go test ./...")
 	m.approvalAllowAlwaysOK = true
 	m.approvalDerivedRule = "Bash(go *)"
 	lines := strings.Split(ansi.Strip(renderApprovalModal(m)), "\n")
-	// Top border, command, two rule rows, separator, four actions, one persistence gap, bottom border.
-	if len(lines) != 11 {
-		t.Fatalf("short card should be 11 rows, got %d:\n%s", len(lines), strings.Join(lines, "\n"))
+	// Two borders, four spacers, one command, two rule rows, a divider, and four actions.
+	if len(lines) != 14 {
+		t.Fatalf("short card should be 14 rows, got %d:\n%s", len(lines), strings.Join(lines, "\n"))
 	}
 }
 
@@ -138,7 +143,7 @@ func TestApprovalCursor_ArrowsMoveAndEnterConfirms(t *testing.T) {
 		t.Fatalf("nothing should be highlighted initially, cursor=%d", m.approvalCursor)
 	}
 	m, _ = applyMsg(m, tea.KeyPressMsg{Code: tea.KeyRight})
-	if m.approvalCursor != 1 || !strings.Contains(stripANSI(renderApprovalModal(m)), "❯ [Y] allow once") {
+	if m.approvalCursor != 1 || !strings.Contains(stripANSI(renderApprovalModal(m)), "❯ [Y] Run once") {
 		t.Fatalf("right should highlight [Y]: cursor=%d\n%s", m.approvalCursor, stripANSI(renderApprovalModal(m)))
 	}
 	m, _ = applyMsg(m, tea.KeyPressMsg{Code: tea.KeyRight})

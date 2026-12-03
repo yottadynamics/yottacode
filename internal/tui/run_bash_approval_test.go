@@ -68,7 +68,7 @@ func TestRenderRunBashApproval_DestructiveSegmentMarked(t *testing.T) {
 			reasonRow = row
 		}
 	}
-	if !strings.HasPrefix(strings.TrimSpace(reasonRow), "⚠ rm with") || strings.Contains(reasonRow, "rm -rf") {
+	if !strings.HasPrefix(strings.TrimSpace(reasonRow), "⚠ DESTRUCTIVE: rm with") || strings.Contains(reasonRow, "rm -rf") {
 		t.Errorf("reason should be its own row under the segment: %q", plain)
 	}
 	if !strings.Contains(body, "\x1b[") {
