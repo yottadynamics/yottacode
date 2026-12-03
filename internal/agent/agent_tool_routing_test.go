@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/yottadynamics/yottacode/internal/adapter"
@@ -263,11 +264,80 @@ func TestAgentTool_SubagentDoneCarriesRoutedModel(t *testing.T) {
 	if doneModel != "smart-1" {
 		t.Errorf("SubagentDone.Model = %q, want smart-1", doneModel)
 	}
-	if out != "smart model handled it" {
+	if !strings.HasPrefix(out, "smart model handled it") {
 		t.Errorf("result = %q, want the smart adapter's reply (proves it actually dispatched there)", out)
 	}
 	tasks := tool.Tasks.List()
 	if len(tasks) != 1 || tasks[0].Model != "smart-1" {
 		t.Errorf("Task.Model not recorded; tasks=%+v", tasks)
+	}
+}
+
+func TestDispatch_ClassifiesEffectiveChildRegistry(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		allow, deny []string
+		write       bool
+	}{
+		{name: "inherit minus writes", deny: []string{"write_*", "run_*"}},
+		{name: "wildcard minus writes", allow: []string{"*"}, deny: []string{"write_*", "run_*"}},
+		{name: "absent and unconditionally stripped tools", allow: []string{"read_file", "write_absent", DispatchToolName, "enter_worktree"}},
+		{name: "no tools", allow: []string{}},
+		{name: "effective write", allow: []string{"write_*"}, write: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := subagents.AgentConfig{Name: "custom", Tools: tc.allow, DisallowedTools: tc.deny}
+			tool, parent := newTestAgentTool(t, []subagents.AgentConfig{cfg}, &countingStreamer{}, false)
+			parent.Register(&WriteFileTool{Cwd: tool.Cwd})
+			parent.Register(&mockTool{name: "enter_worktree"})
+			d := &DispatchTool{Agent: tool, Enabled: true, SupportsBackground: true}
+			parent.Register(d)
+			args := `{"goal":"review","tasks":[{"subagent_type":"custom","prompt":"a"},{"subagent_type":"custom","prompt":"b"}]}`
+			if !tc.write {
+				// File scopes on read tasks are ignored, even when core worktree
+				// tools that are absent here would normally match the wildcard.
+				args = `{"goal":"review","tasks":[{"subagent_type":"custom","prompt":"a","files":["same.go"]},{"subagent_type":"custom","prompt":"b","files":["same.go"]}]}`
+			}
+			out, err := d.Execute(context.Background(), args)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.write {
+				if !strings.Contains(out, "must declare their `files`") {
+					t.Fatalf("effective writer must require file scope: %s", out)
+				}
+				return
+			}
+			if !strings.Contains(out, "2 completed, 0 failed") {
+				t.Fatalf("effective readers should run synchronously outside git without scopes: %s", out)
+			}
+			tasks := tool.Tasks.List()
+			if len(tasks) != 2 {
+				t.Fatalf("dispatch recorded %d tasks, want 2", len(tasks))
+			}
+			for _, task := range tasks {
+				if task.Worktree != "" || len(task.Files) != 0 || !tool.Tasks.HasResume(task.ID) {
+					t.Errorf("shared child should remain resumable: %+v", task)
+				}
+			}
+		})
+	}
+}
+
+func TestAgentTool_ForegroundResumeHintKeepsVerdictLast(t *testing.T) {
+	for _, reply := range []string{"VERDICT: PASS", "first\nsecond\n\nVERDICT: FAIL\r\n", "findings\nVERDICT: PARTIAL"} {
+		cfg := subagents.AgentConfig{Name: "verification"}
+		tool, _ := newTestAgentTool(t, []subagents.AgentConfig{cfg}, &recordingStreamer{replies: []string{reply, reply}}, false)
+		args := `{"subagent_type":"verification","prompt":"check"}`
+		out, err := tool.Execute(context.Background(), args)
+		if err != nil || !strings.Contains(out, "resume_task_id:") || subagents.ParseVerdict(out) != subagents.ParseVerdict(reply) {
+			t.Errorf("verdict lost after adding resume hint: %q, %v", out, err)
+		}
+		if got := tool.Tasks.List()[0].Result; got != reply {
+			t.Errorf("stored verdict reply changed: got %q, want %q", got, reply)
+		}
+		if got, err := tool.Execute(withPlainAgentResult(context.Background()), args); err != nil || got != reply {
+			t.Errorf("plain verdict reply changed: got %q, %v; want %q", got, err, reply)
+		}
 	}
 }

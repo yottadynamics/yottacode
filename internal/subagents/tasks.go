@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"maps"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -192,6 +194,147 @@ type Registry struct {
 	mu      syncutil.RWMutex
 	tasks   map[string]*Task
 	waiters map[string][]chan struct{}
+
+	// histories holds the conversation and last-seen file versions of finished
+	// shared-workspace subagents (Agent's resume_task_id).
+	// In-memory only — a rehydrated task is a historical record, not a
+	// resumable run. historyOrder is insertion order, used to evict the
+	// oldest once maxResumableHistories is exceeded.
+	histories    map[string]ResumeState
+	historyOrder []string
+	historyBytes int
+}
+
+// maxResumableHistories bounds how many finished subagent conversations are
+// kept in memory for resume. Each is a full child history, so the cap keeps
+// a long session from accumulating them without limit.
+const maxResumableHistories = 16
+
+// maxResumableHistoryBytes bounds the combined size of saved conversations
+// (message text, tool-call args, images, and read versions). The count cap alone isn't
+// enough: a long research child with large tool outputs can be tens of MB, so
+// the oldest histories are evicted until the total fits, and a single history
+// larger than the whole budget is simply not kept.
+const maxResumableHistoryBytes = 32 << 20
+
+// ResumeState couples the conversation with the file versions its model saw.
+// ReadVersions are canonical paths and logical timestamps from the session's
+// mutation tracker; they are never persisted across sessions.
+type ResumeState struct {
+	History      []adapter.Message
+	ReadVersions map[string]uint64
+}
+
+func historyBytes(state ResumeState) int {
+	n := 0
+	for path := range state.ReadVersions {
+		n += len(path) + 8 // version timestamp
+	}
+	for _, m := range state.History {
+		n += len(m.Content)
+		for _, tc := range m.ToolCalls {
+			n += len(tc.ArgsJSON) + len(tc.Name) + len(tc.ThoughtSignature)
+		}
+		for _, img := range m.Images {
+			n += len(img.Data)
+		}
+	}
+	return n
+}
+
+// SaveHistory records a conversation without any tracked reads.
+func (r *Registry) SaveHistory(id string, history []adapter.Message) {
+	r.SaveResume(id, ResumeState{History: history})
+}
+
+// SaveResume records a resumable run, copying its history and file versions.
+// Worktree workers cannot resume in their original environment, so they never
+// occupy space or evict other entries. Returns false if the state wasn't kept.
+func (r *Registry) SaveResume(id string, state ResumeState) bool {
+	size := historyBytes(state)
+	if len(state.History) == 0 || size > maxResumableHistoryBytes {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if task := r.tasks[id]; task != nil && (task.Worktree != "" || task.Branch != "" || task.Historical || task.Status == TaskCanceled) {
+		return false
+	}
+	if r.histories == nil {
+		r.histories = make(map[string]ResumeState)
+	}
+	if old, ok := r.histories[id]; ok {
+		r.historyBytes -= historyBytes(old)
+	} else {
+		r.historyOrder = append(r.historyOrder, id)
+	}
+	r.histories[id] = cloneResumeState(state)
+	r.historyBytes += size
+	for len(r.historyOrder) > 1 && (len(r.historyOrder) > maxResumableHistories || r.historyBytes > maxResumableHistoryBytes) {
+		oldest := r.historyOrder[0]
+		r.historyBytes -= historyBytes(r.histories[oldest])
+		delete(r.histories, oldest)
+		r.historyOrder = r.historyOrder[1:]
+	}
+	_, kept := r.histories[id]
+	return kept
+}
+
+// HasResume reports whether the task has a cached continuation without copying it.
+func (r *Registry) HasResume(id string) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	_, ok := r.histories[id]
+	return ok
+}
+
+// History returns a copy of the saved conversation for id.
+func (r *Registry) History(id string) ([]adapter.Message, bool) {
+	state, ok := r.Resume(id)
+	return state.History, ok
+}
+
+// Resume returns an independent copy of the saved state, or false when the
+// task has none (never finished, evicted, or rehydrated from a prior session).
+func (r *Registry) Resume(id string) (ResumeState, bool) {
+	r.mu.RLock()
+	state, ok := r.histories[id]
+	r.mu.RUnlock()
+	// Stored entries are immutable; copy outside the lock so large histories
+	// don't block unrelated task updates.
+	return cloneResumeState(state), ok
+}
+
+func cloneResumeState(state ResumeState) ResumeState {
+	state.ReadVersions = maps.Clone(state.ReadVersions)
+	state.History = slices.Clone(state.History)
+	for i := range state.History {
+		m := &state.History[i]
+		m.ToolCalls = slices.Clone(m.ToolCalls)
+		for j := range m.ToolCalls {
+			m.ToolCalls[j].LatencyMS = cloneHistoryValue(m.ToolCalls[j].LatencyMS)
+		}
+		m.Images = slices.Clone(m.Images)
+		for j := range m.Images {
+			m.Images[j].Data = slices.Clone(m.Images[j].Data)
+		}
+		m.Citations = slices.Clone(m.Citations)
+		m.SystemMemoryFiles = slices.Clone(m.SystemMemoryFiles)
+		m.Usage = cloneHistoryValue(m.Usage)
+		m.Timestamp = cloneHistoryValue(m.Timestamp)
+		m.LatencyMS = cloneHistoryValue(m.LatencyMS)
+		m.TTFTMs = cloneHistoryValue(m.TTFTMs)
+		m.WallTimeMS = cloneHistoryValue(m.WallTimeMS)
+	}
+	return state
+}
+
+func cloneHistoryValue[T any](p *T) *T {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
 }
 
 // NewRegistry returns an empty Registry ready for concurrent use.

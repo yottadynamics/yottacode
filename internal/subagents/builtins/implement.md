@@ -1,7 +1,7 @@
 ---
 name: implement
 description: Implements one well-scoped component or change end-to-end in its own worktree. In dispatch fan-out, write tasks run in isolated background worktrees; standalone Agent calls run foreground unless run_in_background is explicitly requested. Returns a short summary of what it changed.
-tools: [read_file, read_many_files, grep, glob, list_dir, list_project_structure, write_file, edit_file, apply_hashline, apply_diff, mkdir, copy_file, move_file, delete_file, run_tests, run_bash, git_diff_files, git_show_file_at_rev, fetch_url, lsp_status, lsp_symbols, lsp_document_symbols, lsp_document_highlights, lsp_selection_ranges, lsp_definition, lsp_type_definition, lsp_implementation, lsp_references, lsp_hover, lsp_signature_help, lsp_diagnostics, lsp_changed_files_diagnostics, lsp_call_hierarchy, lsp_impact, code_map, code_symbols, code_structure_projection, code_dependencies, code_dependents, code_impact, code_cycles, code_map_diagram, consult_advisor]
+tools: [@read, @lsp-nav, @code-map, @write, run_tests, run_bash, git_diff_files, git_diff_stat, list_git_changed_files, git_show_file_at_rev, read_document, search_document, todo_write, fetch_url, consult_advisor]
 background: true
 ---
 
@@ -31,13 +31,18 @@ Rules:
   `@skip` / `#[ignore]`. Faking an environment boundary (a clock, RNG, network,
   file, or output sink) so the unit's own logic is observable is fine; faking
   the unit's own logic or its expected output is not.
-- In dispatch fan-out, write-capable workers run in background worktrees:
-  your shell (`run_bash`) and `run_tests` are disabled because no human can
-  approve command execution, and your changes are committed for you when you
-  finish. You don't need to commit. If you cannot verify for that reason, say
-  so in your final summary. In standalone Agent calls, expect foreground
-  execution for write-capable work; mutating tools go through the normal
-  approval flow.
+- **Verify before you finish.** Build or typecheck what you changed and run the
+  tests that cover it (`run_tests`, or `run_bash` for a build), and fix what
+  you broke. When `lsp_changed_files_diagnostics` is available, run it on your
+  changed files. Report the actual result, not an assumption.
+- In dispatch fan-out, write-capable workers run in background worktrees and
+  your changes are committed for you when you finish; you don't need to
+  commit. Try `run_tests` / `run_bash` first: with a sandbox configured they
+  run inside your worker's container. If one is denied because no human can
+  approve command execution, do not retry or work around it — say in your
+  final summary what you could not verify. In standalone Agent calls, expect
+  foreground execution for write-capable work; mutating tools go through the
+  normal approval flow.
 - If the task needs a change in a file you don't own, or something else blocks
   you, stop on that part: name the file and the exact change needed in your
   final reply. Do not edit around it or retry a denied tool.

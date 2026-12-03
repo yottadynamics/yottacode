@@ -310,6 +310,8 @@ func (t *AgentTool) Description() string {
 	for _, c := range configs {
 		fmt.Fprintf(&b, "- %s: %s\n", c.Name, c.Description)
 	}
+	b.WriteString("\nChoosing a type: use Explore for any lookup (where is X, what calls Y, how many files) — it is the fastest and cheapest; use Plan to design a change; use review/verification to critique or test one; use general-purpose only for open-ended multi-step research no specialised type fits. ")
+	b.WriteString("To send a follow-up or fix-up to a subagent that already finished, pass its task id as resume_task_id instead of starting a fresh one — it keeps everything it already read.\n")
 	b.WriteString("\nSet run_in_background:true to fire-and-forget a long-running investigation; the call returns a task id immediately and completion lands in /subagents.")
 	return b.String()
 }
@@ -337,6 +339,10 @@ func (t *AgentTool) Schema() map[string]any {
 			"notify_on_done": map[string]any{
 				"type":        "boolean",
 				"description": "Background only. If true, you are automatically re-prompted with the subagent's result when it finishes (even after this turn ends) so you can act on it — true fire-and-forget delegation. If false (default), the result is silent until you fetch it with get_subagent_result. Do NOT set this when you intend to collect the result yourself with get_subagent_result in the same turn (e.g. a fan-out you immediately wait on) — that would double up. Ignored for foreground.",
+			},
+			"resume_task_id": map[string]any{
+				"type":        "string",
+				"description": "Optional. Task id (or unique prefix) of a FINISHED subagent of the same subagent_type from this session. The new subagent continues that conversation — it keeps everything it already read and said — and `prompt` is the follow-up message. Use it to send a fix-up or follow-up question instead of re-briefing a fresh subagent. Not available after a restart or for canceled runs.",
 			},
 		},
 		"required": []string{"subagent_type", "prompt"},
@@ -388,6 +394,7 @@ type agentArgs struct {
 	Prompt          string `json:"prompt"`
 	RunInBackground bool   `json:"run_in_background"`
 	NotifyOnDone    bool   `json:"notify_on_done"`
+	ResumeTaskID    string `json:"resume_task_id"`
 }
 
 func parseAgentArgs(argsJSON string) agentArgs {
@@ -459,6 +466,13 @@ func (t *AgentTool) Execute(ctx context.Context, argsJSON string) (string, error
 	// check-then-Add would let all N observe "under cap" before any inserted
 	// and overshoot the ceiling. Build the task first, then reserve-or-reject
 	// in one locked step.
+	var prior subagents.ResumeState
+	if strings.TrimSpace(a.ResumeTaskID) != "" {
+		var msg string
+		if prior, msg = t.resumeHistory(cfg, a.ResumeTaskID); msg != "" {
+			return msg, nil
+		}
+	}
 	taskID := subagents.NewTaskID()
 	transcriptPath := filepath.Join(t.TranscriptDir, fmt.Sprintf("%s-%s.md", cfg.Name, taskID))
 
@@ -553,7 +567,7 @@ func (t *AgentTool) Execute(ctx context.Context, argsJSON string) (string, error
 			// way. decisions stays nil: with no one watching, approval-needed
 			// events still auto-deny inside runChild (the forward path
 			// requires BOTH emitToParent and decisions).
-			result, errored, status, tokens := t.runChild(bgCtx, taskID, cfg, a.Prompt, transcript, emitToParent, nil, childAdapter, childModel, childRunOpts{standaloneBackgroundPolicy: true})
+			result, errored, status, tokens := t.runChild(bgCtx, taskID, cfg, a.Prompt, transcript, emitToParent, nil, childAdapter, childModel, childRunOpts{standaloneBackgroundPolicy: true, prior: prior})
 			t.Tasks.MarkDone(taskID, status, result, errored, tokens)
 			// Read the just-recorded tool-call count off the registry
 			// so the inline card can render accurate stats.
@@ -587,7 +601,7 @@ func (t *AgentTool) Execute(ctx context.Context, argsJSON string) (string, error
 	// Foreground: pass parent's events + decisions so child
 	// ApprovalNeeded events surface on the parent's modal and the
 	// user's verdict routes back to the child's loop.
-	result, errored, status, tokens := t.runChild(childCtx, taskID, cfg, a.Prompt, transcript, emitToParent, parentDecisions, childAdapter, childModel, childRunOpts{})
+	result, errored, status, tokens := t.runChild(childCtx, taskID, cfg, a.Prompt, transcript, emitToParent, parentDecisions, childAdapter, childModel, childRunOpts{prior: prior})
 	t.Tasks.MarkDone(taskID, status, result, errored, tokens)
 	// Read the just-recorded tool-call count off the registry so the
 	// done card can render accurate stats.
@@ -602,10 +616,45 @@ func (t *AgentTool) Execute(ctx context.Context, argsJSON string) (string, error
 		ToolCalls:  toolCalls,
 		Model:      childModel,
 	})
-	if errored {
-		return result, nil // returned as a tool result so the model sees the failure
+	// The model needs the task id to resume this subagent later; the reply
+	// alone carries none. Programmatic callers (deep_research parses the reply
+	// as JSON) opt out via withPlainAgentResult.
+	if !plainAgentResult(ctx) && t.Tasks.HasResume(taskID) {
+		footer := fmt.Sprintf("[subagent task %s — pass resume_task_id:%q to send it a follow-up]", shortTaskIDPrefix(taskID), shortTaskIDPrefix(taskID))
+		result = addAgentResumeHint(result, footer)
 	}
-	return result, nil
+	return result, nil // errored results are returned as a tool result too, so the model sees the failure
+}
+
+// addAgentResumeHint preserves the strict trailing verdict contract used by
+// verification callers while still making the task ID available for follow-ups.
+func addAgentResumeHint(result, hint string) string {
+	if subagents.ParseVerdict(result) == "" {
+		return result + "\n\n" + hint
+	}
+	trimmed := strings.TrimRight(result, " \t\r\n")
+	i := strings.LastIndexByte(trimmed, '\n')
+	if i < 0 {
+		return hint + "\n\n" + result
+	}
+	body, verdict := strings.TrimRight(trimmed[:i], " \t\r\n"), result[i+1:]
+	if body == "" {
+		return hint + "\n\n" + verdict
+	}
+	return body + "\n\n" + hint + "\n\n" + verdict
+}
+
+type plainAgentResultKey struct{}
+
+// withPlainAgentResult makes AgentTool.Execute return the child's reply
+// verbatim, without the model-facing task-id footer.
+func withPlainAgentResult(ctx context.Context) context.Context {
+	return context.WithValue(ctx, plainAgentResultKey{}, true)
+}
+
+func plainAgentResult(ctx context.Context) bool {
+	v, _ := ctx.Value(plainAgentResultKey{}).(bool)
+	return v
 }
 
 // readOnlyChildTools is the set of tools that cannot mutate the user's
@@ -680,15 +729,33 @@ func IsReadOnlyTool(name string) bool {
 	return readOnlyChildTools[name]
 }
 
-// agentIsReadOnly reports whether an agent definition is restricted to the
-// read-only tool set. A wildcard / inherit-all allowlist (empty Tools) is not
-// read-only because it can reach the full registry.
+// agentIsReadOnly is the conservative, config-only opt-in for automatic
+// standalone backgrounding. Dispatch instead inspects effective registries.
 func agentIsReadOnly(cfg *subagents.AgentConfig) bool {
 	if cfg == nil || len(cfg.Tools) == 0 {
 		return false
 	}
 	for _, name := range cfg.Tools {
 		if !readOnlyChildTools[name] {
+			return false
+		}
+	}
+	return true
+}
+
+// childRegistryIsReadOnly classifies the tools actually available to a child
+// after grants and exclusions are applied. Tools that can write when given an
+// output path are mutators even if their usual form just returns text.
+func childRegistryIsReadOnly(reg *Registry) bool {
+	return childRegistryIsReadOnlyFor(reg, nil)
+}
+
+func childRegistryIsReadOnlyFor(reg *Registry, allowed func(string) bool) bool {
+	for _, tool := range reg.Tools() {
+		if allowed != nil && !allowed(tool.Name()) {
+			continue
+		}
+		if _, mutates := tool.(Mutator); mutates || !IsReadOnlyTool(tool.Name()) {
 			return false
 		}
 	}
@@ -792,6 +859,10 @@ type childRunOpts struct {
 	// them. Read-only/no-approval tools still execute normally. Dispatch
 	// background workers use bgPolicy instead; foreground runs leave both false.
 	standaloneBackgroundPolicy bool
+	// prior is the saved conversation and file view for resume_task_id.
+	prior subagents.ResumeState
+	// isolated runs cannot be resumed in the shared workspace.
+	isolated bool
 }
 
 func (t *AgentTool) runChild(
@@ -893,6 +964,7 @@ func (t *AgentTool) runChild(
 		AutoMode:          childAutoMode,
 		YoloMode:          t.YoloMode, // shared (process-wide once entered)
 		MutationLocks:     t.MutationLocks,
+		AccessOwner:       taskID,
 	}
 	if opts.bgPolicy {
 		childCfg.BackgroundApprovalPolicy = dispatchBackgroundApprovalPolicyFor(opts.sandboxed)
@@ -946,11 +1018,21 @@ func (t *AgentTool) runChild(
 		{Role: adapter.RoleSystem, Content: systemPrompt},
 		{Role: adapter.RoleUser, Content: userPrompt},
 	}
+	if len(opts.prior.History) > 0 {
+		// Resume: keep the prior conversation verbatim (so the provider's
+		// prompt cache still hits) and append the follow-up as a new turn.
+		history = append(opts.prior.History,
+			adapter.Message{Role: adapter.RoleUser, Content: userPrompt})
+	}
 
 	childEvents := make(chan Event, 64)
 	childEventsForDrain = childEvents
 	childDecisions := make(chan Decision, 1)
-	errCh := make(chan error, 1)
+	type childTurnResult struct {
+		err          error
+		readVersions map[string]uint64
+	}
+	turnResults := make(chan childTurnResult, 1)
 
 	// Run the child's own loop with the parent batch's approval gate DETACHED.
 	// Only this drain loop (the forwarder) may hold that gate during a
@@ -958,19 +1040,19 @@ func (t *AgentTool) runChild(
 	// block on its decision while we block on the gate. See withoutApprovalGate.
 	turnCtx := withoutApprovalGate(ctx)
 	go func() {
+		var outcome childTurnResult
 		defer func() {
 			if r := recover(); r != nil {
-				// Without this, a panic in the child turn crashes the whole
-				// process AND leaves childEvents unclosed, hanging the drain
-				// loop below forever. Close the channel and report the panic
-				// as the turn error so the parent unblocks cleanly.
-				close(childEvents)
-				errCh <- panicToError("subagent "+cfg.Name+" turn", r)
+				outcome.err = panicToError("subagent "+cfg.Name+" turn", r)
 			}
+			// Do this in the Turn goroutine: the forwarding loop can return
+			// early on cancellation while the child is still unwinding.
+			outcome.readVersions = childCfg.MutationLocks.takeReadVersions(taskID)
+			close(childEvents)
+			turnResults <- outcome
 		}()
-		err := Turn(turnCtx, childCfg, &history, childEvents, childDecisions)
-		close(childEvents)
-		errCh <- err
+		childCfg.MutationLocks.restoreReadVersions(taskID, opts.prior.ReadVersions)
+		outcome.err = Turn(turnCtx, childCfg, &history, childEvents, childDecisions)
 	}()
 
 	// Drain child events synchronously. The translator records every
@@ -1042,7 +1124,7 @@ func (t *AgentTool) runChild(
 		// child's own Turn goroutine is still unwinding on the same
 		// cancelled ctx and may still be concurrently mutating history
 		// (its own orphan-repair for the tool_use it was mid-approval
-		// on) — reading it here without waiting for errCh would race
+		// on) — reading it here without waiting for turnResults would race
 		// that write (found by -race: a concurrent read/append on the
 		// same backing slice). doneTokensAndCalls already prefers the
 		// registry's own thread-safe Task.Usage (updated via AddUsage
@@ -1247,7 +1329,8 @@ func (t *AgentTool) runChild(
 	}
 	flushRepeat()
 
-	turnErr := <-errCh
+	turnResult := <-turnResults
+	turnErr := turnResult.err
 	// Compute the runner's terminal decision. The Turn loop normally
 	// emits one of {TurnDone, IterCap, ErrorEvent} before closing the
 	// events channel, but a context cancellation or a send() that
@@ -1308,6 +1391,14 @@ func (t *AgentTool) runChild(
 	// product. It's approximate (10–15% error band) but useful for
 	// "how big was that delegation?" at-a-glance comparisons.
 	tokensUsed = contextwindow.EstimateTokens(history)
+	// The read versions describe the full history. Do not pair them with a
+	// trimmed prefix: a re-read in the omitted tail could make an old view
+	// in that prefix look current. Worktree runs cannot resume at all.
+	if status != subagents.TaskCanceled && !opts.isolated {
+		if h := resumableHistory(history); h != nil && len(h) == len(history) {
+			t.Tasks.SaveResume(taskID, subagents.ResumeState{History: h, ReadVersions: turnResult.readVersions})
+		}
+	}
 
 	transcript.writeOutcome(outcome, result)
 	transcript.close()
@@ -1484,7 +1575,11 @@ func (t namedApprovalTool) Execute(context.Context, string) (string, error) {
 // in its allowlist cannot reintroduce it.
 func (t *AgentTool) buildChildRegistry(cfg *subagents.AgentConfig) *Registry {
 	out := NewRegistry()
-	for _, tool := range t.ParentRegistry.Tools() {
+	var parentTools []Tool
+	if t.ParentRegistry != nil {
+		parentTools = t.ParentRegistry.Tools()
+	}
+	for _, tool := range parentTools {
 		name := tool.Name()
 		// Worktree swaps are excluded: the child shares the parent's CwdRef and
 		// MutationLockRegistry, and the parent's own Agent call holds the
@@ -1504,6 +1599,10 @@ func (t *AgentTool) buildChildRegistry(cfg *subagents.AgentConfig) *Registry {
 		if name == processToolName {
 			continue
 		}
+		if name == "todo_write" {
+			out.Register(&TodoWriteTool{Store: NewPlanStore()})
+			continue
+		}
 		if rb, ok := tool.(*RunBashTool); ok && rb.Jobs != nil {
 			foreground := *rb
 			foreground.Jobs = nil
@@ -1512,16 +1611,68 @@ func (t *AgentTool) buildChildRegistry(cfg *subagents.AgentConfig) *Registry {
 		}
 		out.Register(tool)
 	}
-	advisor := t.AdvisorAdapter
-	advisorModel := t.AdvisorModel
-	if advisor == nil {
-		advisor = t.SmartAdapter
-		advisorModel = t.SmartModel
-	}
-	if advisor != nil {
-		out.Register(&ConsultAdvisorTool{Advisor: advisor, Model: advisorModel})
+	if cfg.ToolAllowed(ConsultAdvisorToolName) {
+		if adv := t.advisorTool(); adv != nil {
+			out.Register(adv)
+		}
 	}
 	return out
+}
+
+// advisorTool builds the consult_advisor tool for a child, falling back to the
+// smart adapter when no dedicated advisor is configured. nil means no advisor
+// model is available. Callers must still honor the agent's allowlist: the
+// advisor runs on the smart model, so an agent that doesn't list it (e.g. the
+// tool-less research-planner) must not get it.
+func (t *AgentTool) advisorTool() Tool {
+	advisor, model := t.AdvisorAdapter, t.AdvisorModel
+	if advisor == nil {
+		advisor, model = t.SmartAdapter, t.SmartModel
+	}
+	if advisor == nil {
+		return nil
+	}
+	return &ConsultAdvisorTool{Advisor: advisor, Model: model}
+}
+
+// resumableHistory trims a finished child's history back to its last complete
+// assistant reply (an assistant message with text and no tool calls), dropping
+// any dangling tool-call/tool-result tail left by an iteration cap or error.
+// Replaying such a tail would hand the provider an unanswered tool_use or an
+// orphaned tool_result and the resumed turn would be rejected. nil means there
+// is nothing safe to resume from (no assistant reply beyond the system+user
+// opening).
+func resumableHistory(history []adapter.Message) []adapter.Message {
+	for i := len(history) - 1; i >= 0; i-- {
+		m := history[i]
+		if m.Role == adapter.RoleAssistant && len(m.ToolCalls) == 0 && strings.TrimSpace(m.Content) != "" {
+			return history[:i+1]
+		}
+	}
+	return nil
+}
+
+// resumeHistory resolves resume_task_id to the saved conversation of a finished
+// shared-workspace subagent of the same type. A non-empty message is a recoverable
+// error for the model.
+func (t *AgentTool) resumeHistory(cfg *subagents.AgentConfig, idOrPrefix string) (subagents.ResumeState, string) {
+	task, ok := t.Tasks.FindByPrefix(strings.TrimSpace(idOrPrefix))
+	if !ok {
+		return subagents.ResumeState{}, fmt.Sprintf("error: resume_task_id %q matches no subagent task (or the prefix is ambiguous)", idOrPrefix)
+	}
+	switch {
+	case task.Status == subagents.TaskRunning:
+		return subagents.ResumeState{}, fmt.Sprintf("error: task %s is still running; wait for it (get_subagent_result) before resuming it", shortTaskIDPrefix(task.ID))
+	case task.AgentType != cfg.Name:
+		return subagents.ResumeState{}, fmt.Sprintf("error: task %s ran as %q, not %q; resume with the same subagent_type", shortTaskIDPrefix(task.ID), task.AgentType, cfg.Name)
+	case task.Worktree != "" || task.Branch != "":
+		return subagents.ResumeState{}, fmt.Sprintf("error: task %s was a dispatch worktree worker and cannot be resumed", shortTaskIDPrefix(task.ID))
+	}
+	h, ok := t.Tasks.Resume(task.ID)
+	if !ok {
+		return subagents.ResumeState{}, fmt.Sprintf("error: task %s has no resumable conversation (canceled, evicted, or from a previous session); start a fresh subagent", shortTaskIDPrefix(task.ID))
+	}
+	return h, ""
 }
 
 // isWorktreeSwapTool reports whether name mutates the session's shared cwd and

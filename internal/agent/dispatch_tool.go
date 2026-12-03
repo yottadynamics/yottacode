@@ -228,6 +228,7 @@ func parseDispatchArgs(argsJSON string) dispatchArgs {
 type dispatchChild struct {
 	spec     dispatchTaskSpec
 	cfg      *subagents.AgentConfig
+	shared   *Registry // filtered shared-cwd tool snapshot used for admission and execution
 	taskID   string
 	isWrite  bool
 	branch   string // write only
@@ -306,6 +307,10 @@ func (t *DispatchTool) Execute(ctx context.Context, argsJSON string) (string, er
 
 	// Resolve each task's agent config + classify read vs write.
 	children := make([]*dispatchChild, len(a.Tasks))
+	var isolatedTools *Registry
+	// Some callers supply only the isolated worktree toolset. Fall back to
+	// that catalog for scoped tasks only when there is no parent toolset.
+	hasParentTools := t.Agent.ParentRegistry != nil && len(t.Agent.ParentRegistry.Names()) > 0
 	for i, spec := range a.Tasks {
 		if spec.SubagentType == "" {
 			return fmt.Sprintf("error: task %d is missing subagent_type", i+1), nil
@@ -317,11 +322,15 @@ func (t *DispatchTool) Execute(ctx context.Context, argsJSON string) (string, er
 		if cfg == nil {
 			return t.Agent.unknownSubagentError(spec.SubagentType), nil
 		}
-		children[i] = &dispatchChild{
-			spec:    spec,
-			cfg:     cfg,
-			isWrite: !agentIsReadOnly(cfg),
+		shared := t.Agent.buildChildRegistry(cfg)
+		isWrite := !childRegistryIsReadOnly(shared)
+		if !hasParentTools && len(spec.Files) > 0 {
+			if isolatedTools == nil {
+				isolatedTools = t.buildWorktreeChildRegistry(&subagents.AgentConfig{}, t.Agent.Cwd, t.Agent.Cwd.Get(), nil, false, nil)
+			}
+			isWrite = !childRegistryIsReadOnlyFor(isolatedTools, cfg.ToolAllowed)
 		}
+		children[i] = &dispatchChild{spec: spec, cfg: cfg, shared: shared, isWrite: isWrite}
 	}
 
 	// Overlap guard: write subtasks must declare a non-overlapping file
@@ -555,13 +564,15 @@ func (t *DispatchTool) prepareDispatchChild(c *dispatchChild, batchID string, ba
 		Worktree:       c.worktree,
 		Base:           c.base,
 		BatchID:        batchID,
-		Files:          c.spec.Files,
 		// A background batch re-prompts the model once its LAST worker finishes
 		// (the TUI coalesces pending wakes per BatchID) so the fan-out →
 		// integrate workflow completes on its own instead of stalling until the
 		// user happens to type. Foreground batches return their results inline
 		// — there is nothing to wake.
 		NotifyOnDone: background,
+	}
+	if c.isWrite {
+		c.task.Files = c.spec.Files
 	}
 	return c.task
 }
@@ -676,7 +687,7 @@ func (t *DispatchTool) runDispatchChild(ctx context.Context, c *dispatchChild, b
 		defer c.cancel()
 	}
 
-	opts := childRunOpts{bgPolicy: background}
+	opts := childRunOpts{reg: c.shared, bgPolicy: background, isolated: c.isWrite}
 	if c.isWrite {
 		// A write worker's worktree is a different absolute path than
 		// whatever the parent session's own container has mounted, so it
@@ -941,6 +952,30 @@ func (t *DispatchTool) buildWorktreeChildRegistry(cfg *subagents.AgentConfig, cw
 		MediaRenderTimeout:     t.MediaRenderTimeout,
 		CommitTrailer:          t.CommitTrailer,
 	})
+	// Session-scoped extras the core cwd-bound set deliberately omits. Without
+	// these an allowlist naming them (implement/test/docs/review list
+	// fetch_url, implement/test list consult_advisor) would silently resolve to
+	// nothing in a worktree worker. Only stateless tools are shared; todo_write
+	// gets the worker its OWN plan store (below) because the parent's would be
+	// overwritten by it. Unattended (background)
+	// workers get none of them — the background policy denies network and
+	// advisor calls anyway, so registering them would only invite wasted calls.
+	if !background && t.Agent != nil {
+		if t.Agent.ParentRegistry != nil {
+			for _, name := range []string{"fetch_url", "web_search"} {
+				if tool, ok := t.Agent.ParentRegistry.Get(name); ok {
+					core.Register(tool)
+				}
+			}
+		}
+		if adv := t.Agent.advisorTool(); adv != nil {
+			core.Register(adv)
+		}
+	}
+	// A private plan store: a worker can track its own steps, and the parent's
+	// plan is untouched. The loop's TodoUpdate for it lands on the worker's
+	// own event stream (transcript), never the parent's plan card.
+	core.Register(&TodoWriteTool{Store: NewPlanStore()})
 	out := NewRegistry()
 	for _, tool := range core.Tools() {
 		if cfg.ToolAllowed(tool.Name()) {

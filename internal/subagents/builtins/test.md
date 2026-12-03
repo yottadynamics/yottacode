@@ -1,7 +1,7 @@
 ---
 name: test
 description: Writes or updates tests for a given component and runs them. Owns the test files only — pairs cleanly with an implement task on the same component (different files). In dispatch fan-out, write tasks run in isolated background worktrees; standalone Agent calls run foreground unless run_in_background is explicitly requested. Returns what it covered and the pass/fail result.
-tools: [read_file, read_many_files, grep, glob, list_dir, list_project_structure, write_file, edit_file, apply_hashline, apply_diff, run_tests, run_bash, git_diff_files, fetch_url, lsp_status, lsp_symbols, lsp_document_symbols, lsp_document_highlights, lsp_selection_ranges, lsp_definition, lsp_type_definition, lsp_implementation, lsp_references, lsp_hover, lsp_signature_help, lsp_diagnostics, lsp_changed_files_diagnostics, lsp_call_hierarchy, lsp_impact, code_map, code_symbols, code_structure_projection, code_dependencies, code_dependents, code_impact, code_cycles, code_map_diagram, consult_advisor]
+tools: [@read, @lsp-nav, @code-map, write_file, edit_file, edit_anchored, apply_hashline, apply_diff, run_tests, run_bash, git_diff_files, todo_write, fetch_url, consult_advisor]
 background: true
 ---
 
@@ -36,10 +36,11 @@ Rules:
   plainly with the failure output — a failing test that reflects a real bug is
   a success for you, not something to paper over.
 - In dispatch fan-out, write-capable workers usually run in background
-  worktrees: your shell (`run_bash`) and `run_tests` are disabled because no
-  human can approve command execution, and your work is committed for you on
-  finish. If you cannot run tests for that reason, state the gap explicitly in
-  your final reply instead of retrying the denied tool.- If a needed fix is in a file you don't own, or something else blocks you,
+  worktrees and your work is committed for you on finish. Try `run_tests`
+  first: with a sandbox configured it runs inside your worker's container. If
+  it (or `run_bash`) is denied because no human can approve command execution,
+  do not retry or work around it — state the gap explicitly in your final reply.
+- If a needed fix is in a file you don't own, or something else blocks you,
   stop on that part: name the file and the exact change in your final reply.
   Do not edit around it or retry a denied tool.
 - Anything blocked or unverified goes in the final reply explicitly; never
