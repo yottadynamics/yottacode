@@ -241,3 +241,60 @@ func TestLoadAll_WarnsOnUnknownFrontmatterKey(t *testing.T) {
 		}
 	}
 }
+
+func TestParseAgentFile_ExplicitEmptyAllowlist(t *testing.T) {
+	cfg, err := ParseAgentFile([]byte("---\nname: x\ntools: []\n---\nbody\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Tools == nil || len(cfg.Tools) != 0 || cfg.ToolAllowed("read_file") {
+		t.Errorf("Tools = %#v, want explicit empty allowlist that denies read_file", cfg.Tools)
+	}
+}
+
+func TestParseAgentFile_MixedAllowWildcardStaysRestricted(t *testing.T) {
+	cfg, err := ParseAgentFile([]byte("---\nname: x\ntools: [*, read_file]\n---\nbody\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.ToolAllowed("read_file") || cfg.ToolAllowed("run_bash") {
+		t.Errorf("Tools = %v, want only read_file allowed", cfg.Tools)
+	}
+}
+
+func TestParseAgentFile_DenyWildcard(t *testing.T) {
+	for _, value := range []string{`*`, `"*"`, `[*]`, `["*"]`, `[read_file, *]`} {
+		t.Run(value, func(t *testing.T) {
+			cfg, err := ParseAgentFile([]byte("---\nname: x\ntools: [read_file, run_bash]\ndisallowed_tools: " + value + "\n---\nbody\n"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, tool := range []string{"read_file", "run_bash"} {
+				if cfg.ToolAllowed(tool) {
+					t.Errorf("disallowed_tools: %s allowed %q", value, tool)
+				}
+			}
+		})
+	}
+}
+
+func TestParseAgentFile_DenyGroup(t *testing.T) {
+	for _, tc := range []struct {
+		value    string
+		wantRead bool
+	}{
+		{"[@git]", true},
+		{"[@git, @typo]", false},
+	} {
+		t.Run(tc.value, func(t *testing.T) {
+			cfg, err := ParseAgentFile([]byte("---\nname: x\ndisallowed_tools: " + tc.value + "\n---\nbody\n"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.ToolAllowed("git_commit") || cfg.ToolAllowed("read_file") != tc.wantRead {
+				t.Errorf("disallowed_tools: %s: git_commit allowed = %v, read_file allowed = %v; want false, %v",
+					tc.value, cfg.ToolAllowed("git_commit"), cfg.ToolAllowed("read_file"), tc.wantRead)
+			}
+		})
+	}
+}

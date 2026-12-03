@@ -1554,16 +1554,7 @@ approved:
 		cwdBefore = cfg.Cwd.Get()
 	}
 
-	var out string
-	var images []adapter.ImageBlock
-	var err error
-	if mm, ok := tool.(MultimodalTool); ok {
-		var res MultimodalResult
-		res, err = mm.ExecuteMultimodal(toolCtx, argsJSON)
-		out, images = res.Content, res.Images
-	} else {
-		out, err = tool.Execute(toolCtx, argsJSON)
-	}
+	out, images, readKeys, readVersion, err := executeWithFileAccess(toolCtx, tool, argsJSON, cwdBefore, cfg.MutationLocks)
 	// Inline path-trust elevation: if the write validator rejected
 	// the target as outside the workspace, give the user a chance to
 	// elevate (allow once / trust for session) before the model sees
@@ -1581,13 +1572,7 @@ approved:
 			}
 			if d != Deny {
 				approvalSource = "user-path-elevation"
-				if mm, ok := tool.(MultimodalTool); ok {
-					var res MultimodalResult
-					res, err = mm.ExecuteMultimodal(toolCtx, argsJSON)
-					out, images = res.Content, res.Images
-				} else {
-					out, err = tool.Execute(toolCtx, argsJSON)
-				}
+				out, images, readKeys, readVersion, err = executeWithFileAccess(toolCtx, tool, argsJSON, cwdBefore, cfg.MutationLocks)
 			} else {
 				approvalSource = "user-path-elevation-denied"
 			}
@@ -1610,10 +1595,8 @@ approved:
 		return msg, nil, false, approvalSource, nil
 	}
 	if cfg.MutationLocks != nil {
-		cfg.MutationLocks.NoteWrite(accessOwnerOf(cfg), mutPaths)
-		if cwd := cfg.Cwd; cwd != nil {
-			cfg.MutationLocks.NoteRead(accessOwnerOf(cfg), readToolPaths(tool.Name(), argsJSON, cwd.Get()))
-		}
+		cfg.MutationLocks.NoteWrite(owner, mutPaths)
+		cfg.MutationLocks.noteReadResult(owner, readKeys, readVersion)
 	}
 	resultEvent := ToolResult{ToolCallID: toolCallID(tc), ToolName: tool.Name(), Output: out, Errored: false}
 	if err := send(ctx, events, resultEvent); err != nil {
@@ -1639,6 +1622,42 @@ approved:
 		}
 	}
 	return out, images, false, approvalSource, nil
+}
+
+// executeWithFileAccess captures the read clock before I/O and returns only
+// the canonical paths the tool actually showed to the caller.
+func executeWithFileAccess(ctx context.Context, tool Tool, argsJSON, cwd string, locks *MutationLockRegistry) (out string, images []adapter.ImageBlock, readKeys []string, version uint64, err error) {
+	if locks != nil {
+		if batch, ok := tool.(*ReadManyFilesTool); ok {
+			version = locks.readVersion()
+			out, readKeys, err = batch.executeWithReadPaths(ctx, argsJSON, true)
+			return
+		}
+		if tool.Name() == "read_file" {
+			version = locks.readVersion()
+			if reader, ok := tool.(*ReadFileTool); ok {
+				cwd = reader.Cwd.Get()
+			}
+			readKeys = readToolPaths(tool.Name(), argsJSON, cwd)
+			for i, path := range readKeys {
+				readKeys[i] = canonicalMutationPath(path)
+			}
+		}
+	}
+	if mm, ok := tool.(MultimodalTool); ok {
+		var res MultimodalResult
+		res, err = mm.ExecuteMultimodal(ctx, argsJSON)
+		out, images = res.Content, res.Images
+	} else {
+		out, err = tool.Execute(ctx, argsJSON)
+	}
+	// read_file formats text as numbered lines (or receipts). Raw skip
+	// notices and image labels without an image are not file content.
+	if err != nil || strings.HasPrefix(out, "[skipped:") ||
+		(strings.HasPrefix(out, "[image:") && len(images) == 0) {
+		readKeys = nil
+	}
+	return
 }
 
 // planAware is the optional capability marker for tools that maintain

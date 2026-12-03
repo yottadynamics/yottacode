@@ -228,6 +228,7 @@ func parseDispatchArgs(argsJSON string) dispatchArgs {
 type dispatchChild struct {
 	spec     dispatchTaskSpec
 	cfg      *subagents.AgentConfig
+	shared   *Registry // filtered shared-cwd tool snapshot used for admission and execution
 	taskID   string
 	isWrite  bool
 	branch   string // write only
@@ -306,6 +307,10 @@ func (t *DispatchTool) Execute(ctx context.Context, argsJSON string) (string, er
 
 	// Resolve each task's agent config + classify read vs write.
 	children := make([]*dispatchChild, len(a.Tasks))
+	var isolatedTools *Registry
+	// Some callers supply only the isolated worktree toolset. Fall back to
+	// that catalog for scoped tasks only when there is no parent toolset.
+	hasParentTools := t.Agent.ParentRegistry != nil && len(t.Agent.ParentRegistry.Names()) > 0
 	for i, spec := range a.Tasks {
 		if spec.SubagentType == "" {
 			return fmt.Sprintf("error: task %d is missing subagent_type", i+1), nil
@@ -317,11 +322,15 @@ func (t *DispatchTool) Execute(ctx context.Context, argsJSON string) (string, er
 		if cfg == nil {
 			return t.Agent.unknownSubagentError(spec.SubagentType), nil
 		}
-		children[i] = &dispatchChild{
-			spec:    spec,
-			cfg:     cfg,
-			isWrite: !agentIsReadOnly(cfg),
+		shared := t.Agent.buildChildRegistry(cfg)
+		isWrite := !childRegistryIsReadOnly(shared)
+		if !hasParentTools && len(spec.Files) > 0 {
+			if isolatedTools == nil {
+				isolatedTools = t.buildWorktreeChildRegistry(&subagents.AgentConfig{}, t.Agent.Cwd, t.Agent.Cwd.Get(), nil, false, nil)
+			}
+			isWrite = !childRegistryIsReadOnlyFor(isolatedTools, cfg.ToolAllowed)
 		}
+		children[i] = &dispatchChild{spec: spec, cfg: cfg, shared: shared, isWrite: isWrite}
 	}
 
 	// Overlap guard: write subtasks must declare a non-overlapping file
@@ -555,13 +564,15 @@ func (t *DispatchTool) prepareDispatchChild(c *dispatchChild, batchID string, ba
 		Worktree:       c.worktree,
 		Base:           c.base,
 		BatchID:        batchID,
-		Files:          c.spec.Files,
 		// A background batch re-prompts the model once its LAST worker finishes
 		// (the TUI coalesces pending wakes per BatchID) so the fan-out →
 		// integrate workflow completes on its own instead of stalling until the
 		// user happens to type. Foreground batches return their results inline
 		// — there is nothing to wake.
 		NotifyOnDone: background,
+	}
+	if c.isWrite {
+		c.task.Files = c.spec.Files
 	}
 	return c.task
 }
@@ -676,7 +687,7 @@ func (t *DispatchTool) runDispatchChild(ctx context.Context, c *dispatchChild, b
 		defer c.cancel()
 	}
 
-	opts := childRunOpts{bgPolicy: background}
+	opts := childRunOpts{reg: c.shared, bgPolicy: background, isolated: c.isWrite}
 	if c.isWrite {
 		// A write worker's worktree is a different absolute path than
 		// whatever the parent session's own container has mounted, so it

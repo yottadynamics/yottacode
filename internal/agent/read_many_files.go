@@ -60,8 +60,8 @@ const (
 //     them separately; that note only echoes paths the caller supplied.
 //   - A file that cannot be read (missing, unreadable, not a regular file) gets
 //     an inline "[error: …]" section and does not abort the batch; binary or
-//     non-UTF-8 content gets an inline "[skipped: …]" section. If no file could
-//     be read at all, the call returns an error instead.
+//     non-UTF-8 content gets an inline "[skipped: …]" section. If all emitted
+//     sections are file errors, the call returns an error instead.
 type ReadManyFilesTool struct {
 	Cwd           *CwdRef
 	DenyReadPaths []string
@@ -98,21 +98,28 @@ func (t *ReadManyFilesTool) PreviewCall(argsJSON string) string {
 }
 
 func (t *ReadManyFilesTool) Execute(ctx context.Context, argsJSON string) (string, error) {
+	out, _, err := t.executeWithReadPaths(ctx, argsJSON, false)
+	return out, err
+}
+
+// executeWithReadPaths can report the canonical paths whose text sections
+// were returned, without making the loop infer that from model-facing output.
+func (t *ReadManyFilesTool) executeWithReadPaths(ctx context.Context, argsJSON string, track bool) (string, []string, error) {
 	cwd := t.Cwd.Get()
 	pathsArg, offset, limitArg, anchors, err := parseReadManyFilesArgs(argsJSON)
 	if err != nil {
-		return "", fmt.Errorf("read_many_files: invalid args: %w", err)
+		return "", nil, fmt.Errorf("read_many_files: invalid args: %w", err)
 	}
 	if len(pathsArg) == 0 {
-		return "", fmt.Errorf("read_many_files: paths is required")
+		return "", nil, fmt.Errorf("read_many_files: paths is required")
 	}
 	for i, path := range pathsArg {
 		if path == "" {
-			return "", fmt.Errorf("read_many_files: path %d is empty", i+1)
+			return "", nil, fmt.Errorf("read_many_files: path %d is empty", i+1)
 		}
 	}
 	if len(pathsArg) > defaultReadManyMaxFiles {
-		return "", fmt.Errorf("read_many_files: too many paths (%d > %d)", len(pathsArg), defaultReadManyMaxFiles)
+		return "", nil, fmt.Errorf("read_many_files: too many paths (%d > %d)", len(pathsArg), defaultReadManyMaxFiles)
 	}
 	if offset < 0 {
 		offset = 0
@@ -131,20 +138,20 @@ func (t *ReadManyFilesTool) Execute(ctx context.Context, argsJSON string) (strin
 	for i, rel := range paths {
 		p := resolvePath(cwd, rel)
 		if err := ValidateReadPath(p, t.DenyReadPaths); err != nil {
-			return "", fmt.Errorf("read_many_files: %w", err)
+			return "", nil, fmt.Errorf("read_many_files: %w", err)
 		}
 		resolved[i] = p
 	}
 
 	var (
-		b        strings.Builder
-		failures []string
-		sections int
-		readable int
+		b         strings.Builder
+		failures  []string
+		sections  int
+		readPaths []string
 	)
 	for i, rel := range paths {
 		if err := ctx.Err(); err != nil {
-			return "", fmt.Errorf("read_many_files: %w", err)
+			return "", nil, fmt.Errorf("read_many_files: %w", err)
 		}
 		header := "==> " + rel + " <==\n"
 		sepLen := 0
@@ -158,14 +165,18 @@ func (t *ReadManyFilesTool) Execute(ctx context.Context, argsJSON string) (strin
 				maxReadManyTotalBytes, len(skipped), strings.Join(skipped, ", "))
 			break
 		}
-		body, failure, err := readManyOne(ctx, resolved[i], rel, offset, limit, anchors, budget)
+		var key string
+		if track {
+			key = canonicalMutationPath(resolved[i])
+		}
+		body, readable, failure, err := readManyOne(ctx, resolved[i], rel, offset, limit, anchors, budget)
 		if err != nil {
-			return "", fmt.Errorf("read_many_files: %w", err)
+			return "", nil, fmt.Errorf("read_many_files: %w", err)
 		}
 		if failure != "" {
 			failures = append(failures, rel+": "+failure)
-		} else {
-			readable++
+		} else if readable && track {
+			readPaths = append(readPaths, key)
 		}
 		if sections > 0 {
 			b.WriteByte('\n')
@@ -174,34 +185,37 @@ func (t *ReadManyFilesTool) Execute(ctx context.Context, argsJSON string) (strin
 		b.WriteString(body)
 		sections++
 	}
-	if readable == 0 && len(failures) > 0 {
-		return "", fmt.Errorf("read_many_files: %s", strings.Join(failures, "; "))
+	// A binary skip is informational, not a file error. Preserve the inline
+	// output whenever any emitted section is not an error.
+	if sections > 0 && len(failures) == sections {
+		return "", nil, fmt.Errorf("read_many_files: %s", strings.Join(failures, "; "))
 	}
-	return b.String(), nil
+	return b.String(), readPaths, nil
 }
 
 // readManyOne reads and renders one file's section body within budget bytes.
 // When the file cannot be read, body is the inline "[error: …]" text and
-// failure carries the bare reason. A non-nil err is reserved for context
-// cancellation, which aborts the whole call.
-func readManyOne(ctx context.Context, path, rel string, offset, limit int64, anchors bool, budget int) (body, failure string, err error) {
+// failure carries the bare reason. readable is true only for text (including
+// an empty window), not for skipped non-text content. A non-nil err aborts the
+// whole call on context cancellation.
+func readManyOne(ctx context.Context, path, rel string, offset, limit int64, anchors bool, budget int) (body string, readable bool, failure string, err error) {
 	f, info, openErr := openRegularFile(path)
 	if openErr != nil {
 		msg := readManyFailure(openErr)
-		return "[error: " + msg + "]", msg, nil
+		return "[error: " + msg + "]", false, msg, nil
 	}
 	defer f.Close()
 
 	w, readErr := readManyWindowFrom(ctx, f, info.Size(), offset, limit, anchors)
 	if readErr != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return "", "", ctxErr
+			return "", false, "", ctxErr
 		}
 		msg := readManyFailure(readErr)
-		return "[error: " + msg + "]", msg, nil
+		return "[error: " + msg + "]", false, msg, nil
 	}
 	if reason := nonTextReason(w.data, offset > 0); reason != "" {
-		return nonTextSkipMessage(reason), "", nil
+		return nonTextSkipMessage(reason), false, "", nil
 	}
 	// A byte offset may split a UTF-8 rune. Do not emit an invalid leading
 	// fragment: drop the continuation bytes and adjust the receipt offset so
@@ -217,9 +231,9 @@ func readManyOne(ctx context.Context, path, rel string, offset, limit int64, anc
 	body, renderErr := renderReadManyBody(rel, w, offset, anchors, budget)
 	if renderErr != nil {
 		msg := readManyFailure(renderErr)
-		return "[error: " + msg + "]", msg, nil
+		return "[error: " + msg + "]", false, msg, nil
 	}
-	return body, "", nil
+	return body, true, "", nil
 }
 
 // readManyFailure reduces an error to its bare reason: the path is already in

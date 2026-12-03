@@ -145,3 +145,64 @@ func TestValidateToolAllowlists_CustomOptionalToolStillWarns(t *testing.T) {
 		t.Fatalf("Tools = %v, want disabled tool dropped", configs[0].Tools)
 	}
 }
+
+func TestLoadAll_FilteredAllowlistDoesNotInherit(t *testing.T) {
+	t.Setenv("YOTTACODE_HOME", t.TempDir())
+	project := t.TempDir()
+	dir := ProjectAgentsDir(project)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for name, tools := range map[string]string{
+		"UnknownTool":  "[no_such_tool]",
+		"UnknownGroup": "[*, @no_such_group*]",
+	} {
+		body := []byte("---\nname: " + name + "\ntools: " + tools + "\n---\nbody\n")
+		if err := os.WriteFile(filepath.Join(dir, name+".md"), body, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	res, err := LoadAll(project, map[string]bool{"read_file": true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// researcher lists web_search (feature-gated) and fetch_url, neither available here.
+	for _, name := range []string{"UnknownTool", "UnknownGroup", "researcher"} {
+		cfg := Find(res.Configs, name)
+		if cfg == nil {
+			t.Fatalf("%s missing", name)
+		}
+		if cfg.Tools == nil || len(cfg.Tools) != 0 || cfg.ToolAllowed("read_file") {
+			t.Errorf("%s Tools = %#v, want a filtered, explicit empty allowlist that denies read_file", name, cfg.Tools)
+		}
+	}
+	inherited := Find(res.Configs, "general-purpose")
+	if inherited == nil || !inherited.ToolAllowed("read_file") {
+		t.Error("general-purpose should still inherit read_file")
+	}
+}
+
+func TestLoadAll_UnknownDenyGroupWarnsWithoutRegistry(t *testing.T) {
+	t.Setenv("YOTTACODE_HOME", t.TempDir())
+	project := t.TempDir()
+	dir := ProjectAgentsDir(project)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	body := []byte("---\nname: general-purpose\ndisallowed_tools: [@git, @typo]\n---\nbody\n")
+	if err := os.WriteFile(filepath.Join(dir, "override.md"), body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res, err := LoadAll(project, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := Find(res.Configs, "general-purpose")
+	if cfg == nil || cfg.Source != "project" || cfg.ToolAllowed("read_file") {
+		t.Fatalf("want the project override to remain loaded and deny read_file, got %+v", cfg)
+	}
+	if len(res.Warnings) != 1 || !strings.Contains(res.Warnings[0], `"general-purpose" (project)`) ||
+		!strings.Contains(res.Warnings[0], `"@typo" in disallowed_tools`) || !strings.Contains(res.Warnings[0], "denying all tools") {
+		t.Errorf("warnings = %v, want only the unknown deny group warning", res.Warnings)
+	}
+}

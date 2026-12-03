@@ -213,7 +213,7 @@ Fields:
 - `name` (required) — letters/digits/underscore/hyphen, max 64 chars. Used directly as `subagent_type` in tool calls.
 - `description` (required) — one line shown to the parent model in the `Agent` tool schema.
 - `tools` (optional) — allowlist of tool names. Defaults to "inherit all parent tools (minus `Agent` itself)". Use `*` or `["*"]` to be explicit. Entries may be exact names, a trailing-`*` prefix wildcard (`lsp_*`), or a `@group` that expands to a bundle: `@read` (file read/search/list), `@lsp-nav` (read-only LSP), `@code-map` (Code Map queries), `@write` (file mutation), `@git` (every `git_*` tool). The stock definitions use groups so their lists don't drift apart.
-- `disallowed_tools` (optional) — tools to remove from whatever `tools` (or inherit-all) grants; same name/wildcard/`@group` syntax, and it always wins. `disallowed_tools: [@git]` makes "everything except git" without listing the rest. This narrows the *tool surface*; it is not a per-agent permission-rule set — approvals still follow the parent's `permissions.json`.
+- `disallowed_tools` (optional) — tools to remove from whatever `tools` (or inherit-all) grants; same name/wildcard/`@group` syntax, and it always wins. `disallowed_tools: [@git]` makes "everything except git" without listing the rest. A deny `*` removes every tool. An unknown deny group also blocks every tool and emits a warning. An explicit allowlist that resolves to no tools grants nothing. This narrows the *tool surface*; it is not a per-agent permission-rule set — approvals still follow the parent's `permissions.json`.
 - `model` (optional) — adapter model override for this agent. Honored when
   cache-safe task routing is enabled (`[router].mode` = `manual` or `auto`) and
   the model name resolves successfully. An unknown or unconfigured name falls
@@ -277,9 +277,11 @@ run **continues that subagent's conversation**: it keeps everything the
 child already read and said, and `prompt` is appended as the follow-up
 message. Use it to send a fix-up ("the FAIL on X is addressed, re-check")
 or a follow-up question without re-briefing a fresh child. A foreground
-result ends with a `[subagent task <id> — pass resume_task_id:"<id>" …]` line so the
-model can learn the id (a background spawn returns it directly); programmatic callers such as
-`/deep-research` get the reply verbatim, without that line.
+result includes the task ID without displacing a verifier's final `VERDICT:` line.
+Background spawns return the ID directly; programmatic callers such as `/deep-research`
+get the reply verbatim. Each resumed run inherits the file versions the original child
+read. If another agent changed a file, reread it before editing; a reread in one
+resumed run does not refresh a sibling's view.
 
 Rules, each returned to the model as a recoverable error:
 
@@ -601,7 +603,7 @@ every other tool: an agent that doesn't list it (for example the tool-less
 `research-planner`) doesn't get it, and an inherit-all agent does. Foreground
 dispatch workers also receive the stateless `fetch_url`/`web_search` and
 `consult_advisor` tools their definitions list; unattended workers get none of
-them, and each dispatch worker gets its own private `todo_write` plan (the parent's plan is never touched). The model each subagent ran on shows in the
+them, and each child with `todo_write`, including standalone foreground children, gets its own private plan (the parent's plan is never touched). The model each subagent ran on shows in the
 `/subagents` picker and on its completion card. (Per-subagent token figures are estimates; yottacode does not yet
 aggregate per-model token totals across a session.)
 

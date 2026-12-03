@@ -3,9 +3,13 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/yottadynamics/yottacode/internal/adapter"
 	"github.com/yottadynamics/yottacode/internal/subagents"
@@ -333,6 +337,155 @@ func TestBuiltinPrompts_Regressions(t *testing.T) {
 	for name, c := range byName {
 		if strings.Contains(c.Prompt, ".- If") || strings.Contains(c.Prompt, ".- **") {
 			t.Errorf("%s prompt has two bullets fused together by a lost newline", name)
+		}
+	}
+}
+
+func TestAgentTool_PrivateTodoStore(t *testing.T) {
+	cfg := subagents.AgentConfig{Name: "planner", Tools: []string{"todo_write"}}
+	tool, parent := newTestAgentTool(t, []subagents.AgentConfig{cfg}, nil, false)
+	parentTodo := &TodoWriteTool{Store: NewPlanStore()}
+	parent.Register(parentTodo)
+	parentTodo.Store.Replace([]Todo{{Content: "parent", Status: TodoPending}})
+
+	first := tool.buildChildRegistry(&cfg).mustGet(t, "todo_write").(*TodoWriteTool)
+	second := tool.buildChildRegistry(&cfg).mustGet(t, "todo_write").(*TodoWriteTool)
+	if _, err := first.Execute(context.Background(), `{"todos":[{"content":"first child","status":"in_progress"}]}`); err != nil {
+		t.Fatal(err)
+	}
+	if got := first.Store.Snapshot(); len(got) != 1 || got[0].Content != "first child" {
+		t.Fatalf("first child plan = %#v", got)
+	}
+	if got := parentTodo.Store.Snapshot(); len(got) != 1 || got[0].Content != "parent" {
+		t.Fatalf("parent plan changed: %#v", got)
+	}
+	if got := second.Store.Snapshot(); len(got) != 0 {
+		t.Fatalf("sibling plan changed: %#v", got)
+	}
+}
+
+// The two resumed runs fork the same history. One refreshes its read while
+// the other tries to overwrite using the old view. The refresh must not leak.
+func TestAgentTool_ResumeReadVersionsAcrossBranches(t *testing.T) {
+	cfg := subagents.AgentConfig{Name: "writer", Tools: []string{"read_file", "write_file"}}
+	refresh := make(chan struct{})
+	staleDone := make(chan struct{})
+	seen := make(chan string, 2)
+	stream := lifecycleStreamer(func(ctx context.Context, msgs []adapter.Message, _ []adapter.Tool) <-chan adapter.StreamEvent {
+		var prompt string
+		var afterUser []adapter.Message
+		for i := len(msgs) - 1; i >= 0; i-- {
+			if msgs[i].Role == adapter.RoleUser {
+				prompt, afterUser = msgs[i].Content, msgs[i+1:]
+				break
+			}
+		}
+		last := msgs[len(msgs)-1].Content
+		read := adapter.ToolCall{ID: "read-" + prompt, Name: "read_file", ArgsJSON: `{"path":"file.txt"}`}
+		write := adapter.ToolCall{ID: "write-" + prompt, Name: "write_file", ArgsJSON: `{"path":"file.txt","content":"new"}`}
+		switch {
+		case prompt == "original" && len(afterUser) == 0:
+			return lifecycleReply(sseDone("", read))
+		case prompt == "original":
+			return lifecycleReply(sseDone("saved the original view"))
+		case prompt == "fresh" && len(afterUser) == 0:
+			return lifecycleReply(sseDone("", read))
+		case prompt == "fresh" && len(afterUser) == 2:
+			close(refresh)
+			select {
+			case <-staleDone:
+			case <-ctx.Done():
+			}
+			return lifecycleReply(sseDone("", write))
+		case prompt == "stale" && len(afterUser) == 0:
+			select {
+			case <-refresh:
+			case <-ctx.Done():
+			}
+			return lifecycleReply(sseDone("", write))
+		default:
+			seen <- prompt + ": " + last
+			if prompt == "stale" {
+				close(staleDone)
+			}
+			return lifecycleReply(sseDone("follow-up finished"))
+		}
+	})
+	tool, parent := newTestAgentTool(t, []subagents.AgentConfig{cfg}, stream, false)
+	tool.MutationLocks = &MutationLockRegistry{}
+	tool.AutoMode.Active.Store(true)
+	parent.Register(&ReadFileTool{Cwd: tool.Cwd})
+	parent.Register(&WriteFileTool{Cwd: tool.Cwd, WriteOpts: WritePathOptions{Cwd: tool.Cwd}})
+	p := filepath.Join(tool.Cwd.Get(), "file.txt")
+	if err := os.WriteFile(p, []byte("original\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if out, err := tool.Execute(ctx, `{"subagent_type":"writer","prompt":"original"}`); err != nil || !strings.Contains(out, "saved the original view") {
+		t.Fatalf("original = %q, %v", out, err)
+	}
+	id := tool.Tasks.List()[0].ID
+	if err := os.WriteFile(p, []byte("parent version\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tool.MutationLocks.NoteWrite(mainAccessOwner, []string{p})
+	var wg sync.WaitGroup
+	for _, prompt := range []string{"fresh", "stale"} {
+		args := agentArgsJSON(t, map[string]any{"subagent_type": "writer", "resume_task_id": id, "prompt": prompt})
+		wg.Go(func() {
+			if out, err := tool.Execute(ctx, args); err != nil || !strings.Contains(out, "follow-up finished") {
+				t.Errorf("%s = %q, %v", prompt, out, err)
+			}
+		})
+	}
+	wg.Wait()
+	close(seen)
+	results := map[string]string{}
+	for s := range seen {
+		name, result, _ := strings.Cut(s, ": ")
+		results[name] = result
+	}
+	if !strings.Contains(results["stale"], "changed by the parent agent after you last read") {
+		t.Errorf("stale branch must be blocked, got %q", results["stale"])
+	}
+	if b, err := os.ReadFile(p); err != nil || string(b) != "new" || strings.HasPrefix(results["fresh"], "error:") {
+		t.Errorf("refreshed branch should write successfully, file=%q err=%v tool=%q", b, err, results["fresh"])
+	}
+}
+
+type lifecycleStreamer func(context.Context, []adapter.Message, []adapter.Tool) <-chan adapter.StreamEvent
+
+func (s lifecycleStreamer) ChatStream(ctx context.Context, msgs []adapter.Message, tools []adapter.Tool) <-chan adapter.StreamEvent {
+	return s(ctx, msgs, tools)
+}
+
+func lifecycleReply(reply adapter.StreamEvent) <-chan adapter.StreamEvent {
+	ch := make(chan adapter.StreamEvent, 1)
+	ch <- reply
+	close(ch)
+	return ch
+}
+
+func TestDispatch_WorktreeHistoryIsNotCached(t *testing.T) {
+	tool, _ := newTestAgentTool(t, []subagents.AgentConfig{{Name: "writer", Tools: []string{"write_file"}}}, &recordingStreamer{}, false)
+	tool.MutationLocks = &MutationLockRegistry{}
+	d := &DispatchTool{Agent: tool, Enabled: true}
+	tool.ParentRegistry.Register(&WriteFileTool{Cwd: tool.Cwd})
+	tool.Cwd.Set(dispatchTestRepo(t))
+	out, err := d.Execute(context.Background(), `{"goal":"report","tasks":[
+		{"subagent_type":"writer","prompt":"first","files":["a.txt"]},
+		{"subagent_type":"writer","prompt":"second","files":["b.txt"]}]}`)
+	if err != nil || !strings.Contains(out, "2 completed, 0 failed") {
+		t.Fatalf("dispatch = %q, %v", out, err)
+	}
+	tasks := tool.Tasks.List()
+	if len(tasks) != 2 {
+		t.Fatalf("dispatch recorded %d tasks, want 2", len(tasks))
+	}
+	for _, task := range tasks {
+		if task.Worktree == "" || tool.Tasks.HasResume(task.ID) {
+			t.Errorf("worktree worker must not occupy resume cache: %s, worktree %q", task.ID, task.Worktree)
 		}
 	}
 }

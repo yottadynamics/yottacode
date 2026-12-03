@@ -59,6 +59,11 @@ func LoadAll(cwd string, validToolNames map[string]bool) (LoadResult, error) {
 	}
 
 	for _, c := range res.Configs {
+		for _, name := range c.DisallowedTools {
+			if isToolGroupReference(name) {
+				res.Warnings = append(res.Warnings, fmt.Sprintf("agent %q (%s) references unknown tool group %q in disallowed_tools — denying all tools", c.Name, c.Source, name))
+			}
+		}
 		if len(c.UnknownKeys) > 0 {
 			res.Warnings = append(res.Warnings, fmt.Sprintf("agent %q (%s) has unknown frontmatter key(s) %s — ignored (known: name, description, tools, disallowed_tools, model, background, max_iterations)",
 				c.Name, c.Source, strings.Join(c.UnknownKeys, ", ")))
@@ -124,8 +129,8 @@ var optionalBuiltinTools = map[string]bool{
 
 // validateToolAllowlists drops unknown tool names from each config's
 // allowlist and produces a warning per dropped entry. Unknown names
-// don't fail the load — the agent is still useful with the rest of
-// its allowlist (or a degraded inherit-all if everything dropped).
+// don't fail the load. An explicit allowlist that loses every entry
+// remains non-nil and allows no tools.
 func validateToolAllowlists(configs []AgentConfig, valid map[string]bool) []string {
 	var warnings []string
 	for i := range configs {
@@ -134,7 +139,7 @@ func validateToolAllowlists(configs []AgentConfig, valid map[string]bool) []stri
 		}
 		kept := configs[i].Tools[:0]
 		for _, name := range configs[i].Tools {
-			if valid[name] || strings.HasSuffix(name, "*") {
+			if !isToolGroupReference(name) && (valid[name] || strings.HasSuffix(name, "*")) {
 				kept = append(kept, name)
 				continue
 			}

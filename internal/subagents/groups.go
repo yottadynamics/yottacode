@@ -1,9 +1,11 @@
 package subagents
 
+import "strings"
+
 // toolGroups are named bundles a `tools:` / `disallowed_tools:` frontmatter
 // list can reference as `@name`, so the stock definitions don't each copy
 // 40 tool names and drift apart. Groups expand at parse time; unknown groups
-// are left as-is so the loader's unknown-tool warning surfaces the typo.
+// are left as-is so the loader can warn and the deny list can fail closed.
 var toolGroups = map[string][]string{
 	"read": {"read_file", "read_many_files", "grep", "glob", "list_dir", "list_project_structure"},
 	"lsp-nav": {
@@ -32,6 +34,8 @@ func ToolGroupNames() []string {
 // ToolGroupMembers returns a group's members, or nil when it is unknown.
 func ToolGroupMembers(name string) []string { return toolGroups[name] }
 
+func isToolGroupReference(entry string) bool { return strings.HasPrefix(entry, "@") }
+
 // expandToolGroups replaces `@group` entries with their members, de-duplicating
 // while preserving first-seen order. nil in, nil out (inherit-all stays so).
 func expandToolGroups(in []string) []string {
@@ -47,7 +51,7 @@ func expandToolGroups(in []string) []string {
 		}
 	}
 	for _, n := range in {
-		if len(n) > 1 && n[0] == '@' {
+		if isToolGroupReference(n) {
 			if members, ok := toolGroups[n[1:]]; ok {
 				for _, m := range members {
 					add(m)

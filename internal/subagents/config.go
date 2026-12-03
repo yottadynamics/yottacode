@@ -15,7 +15,7 @@ import (
 type AgentConfig struct {
 	Name        string   // subagent_type the parent uses in the Agent tool call
 	Description string   // shown to the parent model as part of the Agent tool schema
-	Tools       []string // optional tool allowlist; ["*"] or nil means "inherit all parent tools (minus Agent)"
+	Tools       []string // nil inherits parent tools; a non-nil empty allowlist allows none
 	Model       string   // optional adapter model override; empty means inherit parent's
 	Prompt      string   // markdown body — used as the child's system prompt
 	Background  bool     // when true, dispatches default to background unless the caller opts in to foreground
@@ -29,8 +29,8 @@ type AgentConfig struct {
 
 	// DisallowedTools subtracts tools from whatever Tools (or inherit-all)
 	// grants, frontmatter `disallowed_tools`. An entry is an exact tool name or
-	// a prefix wildcard (`git_*`). It lets a custom agent be "everything except
-	// git" without listing the rest, and it always wins over Tools.
+	// a wildcard (`git_*` or `*`). It always wins over Tools. An unresolved
+	// `@group` denies all tools.
 	DisallowedTools []string
 
 	// UnknownKeys lists frontmatter keys the parser did not recognize, so the
@@ -63,7 +63,7 @@ var agentNamePattern = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_-]{0,63}$`)
 //	---
 //	name: Explore
 //	description: Fast read-only search agent for locating code.
-//	tools: [read_file, grep, glob]      # optional; "*" or absent = inherit
+//	tools: [read_file, grep, glob]      # optional; "*" or absent = inherit, [] = none
 //	model: claude-haiku-4-5             # optional
 //	---
 //	<markdown body — used as the child's system prompt>
@@ -92,7 +92,7 @@ func ParseAgentFile(data []byte) (AgentConfig, error) {
 		case "description":
 			cfg.Description = val
 		case "tools":
-			cfg.Tools = expandToolGroups(parseToolList(val))
+			cfg.Tools = expandToolGroups(parseAllowlist(val))
 		case "disallowed_tools":
 			cfg.DisallowedTools = expandToolGroups(parseToolList(val))
 		case "model":
@@ -127,16 +127,27 @@ func ParseAgentFile(data []byte) (AgentConfig, error) {
 	return cfg, nil
 }
 
-// parseToolList accepts the YAML-flow list form (`[a, b, c]`),
-// space/comma-separated tokens, and the wildcard `*` (or `["*"]`).
-// Returns nil for "inherit all"; returns the explicit slice otherwise.
-// Tolerant of quotes and surrounding whitespace so hand-edited
-// frontmatter parses without surprises.
-func parseToolList(val string) []string {
-	val = strings.TrimSpace(val)
-	if val == "" || val == "*" {
+// parseAllowlist normalizes a blank value or a standalone `*` to inherit-all.
+// When mixed with other entries, `*` never widens the explicit allowlist.
+func parseAllowlist(val string) []string {
+	if strings.TrimSpace(val) == "" {
 		return nil
 	}
+	tools := parseToolList(val)
+	if slices.Contains(tools, "*") {
+		tools = slices.DeleteFunc(tools, func(name string) bool { return name == "*" })
+		if len(tools) == 0 {
+			return nil
+		}
+	}
+	return tools
+}
+
+// parseToolList accepts the YAML-flow list form (`[a, b, c]`) and
+// space/comma-separated tokens, tolerating quotes and surrounding whitespace.
+// It preserves wildcard tokens so `*` can also be used to deny all tools.
+func parseToolList(val string) []string {
+	val = strings.TrimSpace(val)
 	if strings.HasPrefix(val, "[") && strings.HasSuffix(val, "]") {
 		val = strings.TrimSuffix(strings.TrimPrefix(val, "["), "]")
 	}
@@ -144,20 +155,11 @@ func parseToolList(val string) []string {
 		return r == ',' || r == ' ' || r == '\t'
 	})
 	out := make([]string, 0, len(parts))
-	wildcard := false
 	for _, p := range parts {
 		p = strings.Trim(p, "\"' \t")
-		if p == "" {
-			continue
+		if p != "" {
+			out = append(out, p)
 		}
-		if p == "*" {
-			wildcard = true
-			continue
-		}
-		out = append(out, p)
-	}
-	if wildcard && len(out) == 0 {
-		return nil
 	}
 	return out
 }
@@ -177,20 +179,22 @@ func parseBool(val string) bool {
 }
 
 // ToolAllowed reports whether the named tool should be exposed to the
-// child registry. Returns true when Tools is nil/empty (inherit all)
-// or when the name is in the allowlist. Caller is still responsible
+// child registry. Unless denied, a tool is allowed when Tools is nil
+// (inherit all) or the name matches an allowlist entry. Caller is still responsible
 // for the unconditional Agent/exit_plan_mode exclusion — this method
-// only encodes the per-config allowlist semantics.
+// only encodes the per-config tool restrictions.
 func (c AgentConfig) ToolAllowed(name string) bool {
 	for _, d := range c.DisallowedTools {
-		if toolPatternMatches(d, name) {
+		if isToolGroupReference(d) || toolPatternMatches(d, name) {
 			return false
 		}
 	}
-	if len(c.Tools) == 0 {
+	if c.Tools == nil {
 		return true
 	}
-	return slices.ContainsFunc(c.Tools, func(p string) bool { return toolPatternMatches(p, name) })
+	return slices.ContainsFunc(c.Tools, func(p string) bool {
+		return !isToolGroupReference(p) && toolPatternMatches(p, name)
+	})
 }
 
 // toolPatternMatches reports whether a tool-list entry matches name: an exact

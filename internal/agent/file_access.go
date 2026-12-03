@@ -39,7 +39,28 @@ func (r *MutationLockRegistry) NoteRead(owner string, paths []string) {
 	defer r.mu.Unlock()
 	r.access.seq++
 	for _, p := range paths {
-		r.markSeenLocked(owner, canonicalMutationPath(p))
+		r.markSeenLocked(owner, canonicalMutationPath(p), r.access.seq)
+	}
+}
+
+// readVersion takes a lower bound on the version the read can observe. A
+// write recorded during the call may have landed after the bytes were read.
+func (r *MutationLockRegistry) readVersion() uint64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.access.seq
+}
+
+// noteReadResult records only returned paths (canonicalized before opening),
+// using the start version rather than the version current at tool completion.
+func (r *MutationLockRegistry) noteReadResult(owner string, keys []string, version uint64) {
+	if len(keys) == 0 {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, key := range keys {
+		r.markSeenLocked(owner, key, version)
 	}
 }
 
@@ -58,11 +79,11 @@ func (r *MutationLockRegistry) NoteWrite(owner string, paths []string) {
 	for _, p := range paths {
 		key := canonicalMutationPath(p)
 		r.access.lastWrite[key] = fileWrite{owner: owner, seq: r.access.seq}
-		r.markSeenLocked(owner, key)
+		r.markSeenLocked(owner, key, r.access.seq)
 	}
 }
 
-func (r *MutationLockRegistry) markSeenLocked(owner, key string) {
+func (r *MutationLockRegistry) markSeenLocked(owner, key string, seq uint64) {
 	if r.access.reads == nil {
 		r.access.reads = map[string]map[string]uint64{}
 	}
@@ -71,7 +92,7 @@ func (r *MutationLockRegistry) markSeenLocked(owner, key string) {
 		m = map[string]uint64{}
 		r.access.reads[owner] = m
 	}
-	m[key] = r.access.seq
+	m[key] = seq
 }
 
 // CheckStale reports the first path owner has read that a DIFFERENT owner has
@@ -107,8 +128,8 @@ func describeAccessOwner(owner string) string {
 	return "another subagent (" + owner + ")"
 }
 
-// readToolPaths returns the absolute paths a read tool call looked at, for the
-// stale-read guard. Only whole-file readers are tracked.
+// readToolPaths returns the paths requested of a tracked file reader. A
+// request alone is not evidence that the caller saw a file's contents.
 func readToolPaths(name, argsJSON, cwd string) []string {
 	switch name {
 	case "read_file":

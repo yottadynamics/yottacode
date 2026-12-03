@@ -721,3 +721,48 @@ func TestRegistry_HistoryByteBudget(t *testing.T) {
 		t.Error("re-saving one id repeatedly must keep it (no phantom byte growth)")
 	}
 }
+
+func TestRegistry_ResumeBranchesOwnTheirState(t *testing.T) {
+	r := NewRegistry()
+	source := ResumeState{
+		History: []adapter.Message{{
+			ToolCalls: []adapter.ToolCall{{Name: "read_file"}},
+			Images:    []adapter.ImageBlock{{Data: []byte{1}}},
+		}},
+		ReadVersions: map[string]uint64{"/file": 7},
+	}
+	if !r.SaveResume("original", source) {
+		t.Fatal("expected resumable state to be saved")
+	}
+	source.History[0].ToolCalls[0].Name = "clobbered"
+	source.History[0].Images[0].Data[0] = 2
+	source.ReadVersions["/file"] = 8
+	branch, ok := r.Resume("original")
+	if !ok {
+		t.Fatal("saved state missing")
+	}
+	branch.History[0].ToolCalls[0].Name = "branch change"
+	branch.History[0].Images[0].Data[0] = 3
+	branch.ReadVersions["/file"] = 9
+	sibling, ok := r.Resume("original")
+	if !ok || sibling.ReadVersions["/file"] != 7 || sibling.History[0].ToolCalls[0].Name != "read_file" || sibling.History[0].Images[0].Data[0] != 1 {
+		t.Fatalf("saved state changed through an alias: %+v", sibling)
+	}
+}
+
+func TestRegistry_WorktreeHistoriesDoNotDisplaceResumableTasks(t *testing.T) {
+	r := NewRegistry()
+	h := []adapter.Message{{Role: adapter.RoleAssistant, Content: "done"}}
+	r.Add(&Task{ID: "shared", Status: TaskCompleted})
+	r.SaveHistory("shared", h)
+	for i := 0; i < maxResumableHistories; i++ {
+		id := NewTaskID()
+		r.Add(&Task{ID: id, Status: TaskCompleted, Worktree: "/isolated"})
+		if r.SaveResume(id, ResumeState{History: h}) || r.HasResume(id) {
+			t.Fatalf("worktree worker %s was cached", id)
+		}
+	}
+	if !r.HasResume("shared") {
+		t.Fatal("worktree workers evicted a resumable task")
+	}
+}
