@@ -271,16 +271,10 @@ func handleSkillsMenuInstallDone(m Model, msg skillsMenuInstallDoneMsg) (Model, 
 	for _, w := range res.Warnings {
 		m.appendLine(styleError.Render("[skills] warning: " + w))
 	}
-	m = reloadSkillsRegistry(m)
-	if m.skillTool != nil && (res.SourceType == skills.SourceOfficial || res.SourceType == skills.SourceLocal) {
-		m.skillTool.Enable(res.Skill.Name)
-		m, _ = recomposeSystemPromptWithSkills(m, m.skillTool.Active())
-	} else if m.skillTool != nil && (res.SourceType == skills.SourceGitHub || res.SourceType == skills.SourceURL) {
-		m.skillTool.Disable(res.Skill.Name)
-		m, _ = recomposeSystemPromptWithSkills(m, m.skillTool.Active())
-		m.appendLine(styleMeta.Render("[skills] external skill installed disabled; enable it from /skills Catalog after review"))
+	if note := scriptsNotice(res); note != "" {
+		m.appendLine(styleMeta.Render(note))
 	}
-	return m, nil
+	return finishSkillsInstall(m, res), nil
 }
 
 // skillsMenuStartUninstall gathers the removable skills and flips the
@@ -365,17 +359,12 @@ func commitSkillsMenuUninstall(m Model) (Model, tea.Cmd) {
 		return m, nil
 	}
 	sk := state.uninstallRows[state.uninstallCursor]
-	if _, err := skills.Uninstall(sk.Name); err != nil {
+	path, err := skills.Uninstall(sk.Name)
+	if err != nil {
 		state.status = "uninstall failed: " + err.Error()
 		return m, nil
 	}
-	m.appendLine(styleAuto.Render("[skills] removed " + sk.Name))
-	m = reloadSkillsRegistry(m)
-	// Best-effort default_on cleanup: a failure here doesn't undo the
-	// removal (the dir is already gone) — surface it and move on.
-	if err := removeFromDefaultOn(sk.Name); err != nil {
-		m.appendLine(styleError.Render("[skills] persistence scrub failed: " + err.Error()))
-	}
+	m = finishSkillsUninstall(m, sk.Name, sk.Source, path)
 	// Rebuild the removable list from the refreshed registry so the
 	// just-removed row drops out. An empty list returns to the menu.
 	state = m.skillsMenu

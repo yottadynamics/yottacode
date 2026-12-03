@@ -6,7 +6,6 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"strings"
 )
 
 // LoadResult is what LoadAll returns: a deduplicated, name-sorted
@@ -73,28 +72,34 @@ func LoadAll(cwd string, reservedNames map[string]bool) (LoadResult, error) {
 // user without any custom skills shouldn't see noise on startup).
 // Slug-validation and name==dir matching happen in ParseSkillFile.
 func loadDir(dir string, scope Scope) ([]Skill, []string) {
-	entries, err := os.ReadDir(dir)
+	root, _, err := openSkillsRoot(dir, scope, false)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, nil
 		}
 		return nil, []string{fmt.Sprintf("read %s skills dir %q: %v", scope, dir, err)}
 	}
+	defer root.Close()
+	entries, err := readDir(root)
+	if err != nil {
+		return nil, []string{fmt.Sprintf("read %s skills dir %q: %v", scope, dir, err)}
+	}
 	var out []Skill
 	var warnings []string
 	for _, e := range entries {
-		if !e.IsDir() {
-			continue
-		}
 		slug := e.Name()
-		// Skip hidden dirs and the conventional staging dirs people use
-		// when developing skills locally.
-		if strings.HasPrefix(slug, ".") || strings.HasPrefix(slug, "_") {
+		if !validSkillName(slug) || (!e.IsDir() && e.Type()&os.ModeSymlink == 0) {
 			continue
 		}
 		skillDir := filepath.Join(dir, slug)
 		skillFile := filepath.Join(skillDir, "SKILL.md")
-		data, err := os.ReadFile(skillFile)
+		child, err := childDir(root, slug, false)
+		if err != nil {
+			warnings = append(warnings, fmt.Sprintf("read %s skill %q: %v", scope, skillDir, err))
+			continue
+		}
+		data, err := readRegular(child, "SKILL.md")
+		child.Close()
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				// A subdir without SKILL.md isn't a skill — silently

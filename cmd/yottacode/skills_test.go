@@ -184,23 +184,15 @@ func TestSkillsCLI_InstallOfficialShortcut(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(home, "skills", "sample", "SKILL.md")); err != nil {
 		t.Errorf("official skill not installed: %v", err)
 	}
-	// Official installs must be usable without a separate /skills trip —
-	// the CLI has no live session to call SkillTool.Enable on, so it has
-	// to persist the enablement into config.toml's [skills] default_on
-	// instead. See TestEnableDefaultOn in internal/skills for the helper
-	// this delegates to.
 	if !strings.Contains(out, "enabled for future sessions") {
 		t.Errorf("install output missing enable confirmation: %q", out)
 	}
-	// config.Save resolves via os.UserHomeDir()+".yottacode", independently
-	// of YOTTACODE_HOME (which only steers skills/session state) — hence
-	// the different join here than the skills-dir checks above.
-	cfgData, err := os.ReadFile(filepath.Join(home, ".yottacode", "config.toml"))
+	out, err = runSkillsCmd(t, "list", "--scope", "user", "--json", "--enabled")
 	if err != nil {
-		t.Fatalf("read config.toml: %v", err)
+		t.Fatal(err)
 	}
-	if !strings.Contains(string(cfgData), `default_on = ["sample"]`) {
-		t.Errorf("config.toml missing default_on entry: %s", cfgData)
+	if row := findInventoryRow(scopedSkillsJSON(t, out), "sample"); row == nil || !row.Enabled {
+		t.Errorf("official install did not persist activation: %s", out)
 	}
 }
 
@@ -379,5 +371,95 @@ func TestSkillsCLI_UpdateRefetches(t *testing.T) {
 	installed, _ := os.ReadFile(filepath.Join(home, "skills", "sample", "SKILL.md"))
 	if !strings.Contains(string(installed), "upd") {
 		t.Errorf("installed copy did not pick up the upstream change: %q", installed)
+	}
+}
+
+func TestSkillsCLI_UpdateReportsMixedBatchFailure(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("YOTTACODE_HOME", home)
+	t.Setenv("HOME", home)
+
+	const upstreamEdit = "\nUpdated upstream.\n"
+	const localEdit = "\nEdited locally.\n"
+	for _, tc := range []struct {
+		name, upstream, local string
+		broken                bool
+	}{
+		{name: "broken-a", broken: true},
+		{name: "broken-b", broken: true},
+		{name: "clean"},
+		{name: "dirty", local: localEdit},
+		{name: "fresh", upstream: upstreamEdit},
+	} {
+		body := strings.Replace(sampleSkillBody, "name: sample", "name: "+tc.name, 1)
+		src := t.TempDir()
+		upstream := filepath.Join(src, "SKILL.md")
+		if err := os.WriteFile(upstream, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := runSkillsCmd(t, "install", src); err != nil {
+			t.Fatalf("install %s: %v\n%s", tc.name, err, out)
+		}
+		if tc.broken || tc.upstream != "" {
+			updated := body + tc.upstream
+			if tc.broken {
+				updated = "not a skill"
+			}
+			if err := os.WriteFile(upstream, []byte(updated), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if tc.local != "" {
+			installed := filepath.Join(home, "skills", tc.name, "SKILL.md")
+			if err := os.WriteFile(installed, []byte(body+tc.local), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	out, err := runSkillsCmd(t, "update", "broken-a", "--dry-run")
+	if err == nil || !strings.Contains(out, "broken-a  error  (parse SKILL.md:") {
+		t.Fatalf("failed preview should report an error row and return an error: %v\n%s", err, out)
+	}
+
+	out, err = runSkillsCmd(t, "update")
+	if err == nil || !strings.Contains(err.Error(), "broken-a, broken-b") {
+		t.Fatalf("mixed batch should return an error summarizing both failures: %v\n%s", err, out)
+	}
+	if strings.Contains(out, "Usage:") {
+		t.Errorf("operational failure should not print usage:\n%s", out)
+	}
+	for _, want := range []string{
+		"broken-a  error  (parse SKILL.md:",
+		"broken-b  error  (parse SKILL.md:",
+		"clean     unchanged",
+		"dirty     skipped-user-modified",
+		"fresh     updated",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in update output:\n%s", want, out)
+		}
+	}
+
+	for _, tc := range []struct{ name, suffix string }{
+		{"broken-a", ""}, {"broken-b", ""}, {"fresh", upstreamEdit}, {"dirty", localEdit},
+	} {
+		installed, err := os.ReadFile(filepath.Join(home, "skills", tc.name, "SKILL.md"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := strings.Replace(sampleSkillBody, "name: sample", "name: "+tc.name, 1) + tc.suffix
+		if string(installed) != want {
+			t.Errorf("installed %s = %q, want %q", tc.name, installed, want)
+		}
+	}
+
+	for _, tc := range []struct{ name, status string }{
+		{"clean", "unchanged"}, {"dirty", "skipped-user-modified"},
+	} {
+		out, err := runSkillsCmd(t, "update", tc.name)
+		if err != nil || !strings.Contains(out, tc.name+"  "+tc.status) {
+			t.Errorf("update %s should succeed with %s: %v\n%s", tc.name, tc.status, err, out)
+		}
 	}
 }

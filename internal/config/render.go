@@ -1,9 +1,9 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 
@@ -177,20 +177,29 @@ func Render(cfg Config) string {
 		b.WriteString("\n")
 	}
 
-	// [skills] is only rendered when default_on is non-empty so the
-	// TOML stays minimal for users who haven't pinned any persistent
-	// preferences. Load backfills an empty DefaultOn when the section
-	// is absent, so omitting it here is lossless.
-	if len(cfg.Skills.DefaultOn) > 0 {
+	if len(cfg.Skills.DefaultOn) > 0 || len(cfg.Skills.Approvals) > 0 {
 		b.WriteString("[skills]\n")
-		b.WriteString("default_on = [")
-		for i, name := range cfg.Skills.DefaultOn {
-			if i > 0 {
-				b.WriteString(", ")
+		if len(cfg.Skills.DefaultOn) > 0 {
+			b.WriteString("default_on = [")
+			for i, name := range cfg.Skills.DefaultOn {
+				if i > 0 {
+					b.WriteString(", ")
+				}
+				fmt.Fprintf(&b, "%q", name)
 			}
-			fmt.Fprintf(&b, "%q", name)
+			b.WriteString("]\n")
 		}
-		b.WriteString("]\n\n")
+		for _, approval := range cfg.Skills.Approvals {
+			b.WriteString("\n[[skills.approvals]]\n")
+			fmt.Fprintf(&b, "name = %q\nscope = %q\n", approval.Name, approval.Scope)
+			if approval.Project != "" {
+				fmt.Fprintf(&b, "project = %q\n", approval.Project)
+			}
+			if approval.Digest != "" {
+				fmt.Fprintf(&b, "digest = %q\n", approval.Digest)
+			}
+		}
+		b.WriteString("\n")
 	}
 
 	for _, s := range cfg.MCPServers {
@@ -280,10 +289,10 @@ func writeRouterModelList(b *strings.Builder, key string, items []string) {
 	b.WriteString("]\n")
 }
 
-// Save writes cfg to path atomically (tmp + rename). Creates parent
-// dirs as needed. The file mode is 0644 — keys live in .env, never
-// here, so 0600 isn't required. Used by every TUI write path
-// (/provider add / /provider remove / /model picker confirm).
+// Save writes cfg to path atomically, creating parent directories as needed.
+// For an existing file, the on-disk [skills] section (including its absence)
+// wins over cfg: model, provider, and other callers can hold stale snapshots.
+// Use EditSkillPreferences for changes to skills.
 func Save(cfg Config, path string) error {
 	if path == "" {
 		var err error
@@ -292,15 +301,21 @@ func Save(cfg Config, path string) error {
 			return err
 		}
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
-	}
-	body := Render(cfg)
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, []byte(body), 0o644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	return withConfigLock(path, func() error {
+		doc, mode, err := readConfigDocument(path)
+		if errors.Is(err, os.ErrNotExist) {
+			return writeConfigFile(path, []byte(Render(cfg)), 0o644)
+		}
+		if err != nil {
+			return err
+		}
+		cfg.Skills = SkillsConfig{}
+		body, err := appendSkillPreferences([]byte(Render(cfg)), doc)
+		if err != nil {
+			return err
+		}
+		return writeConfigFile(path, body, mode)
+	})
 }
 
 // encodeTunables renders only the [context], [retrieval], [memory], [lsp],

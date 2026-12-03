@@ -16,11 +16,11 @@ package skills
 // without breaking older binaries.
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"sort"
 	"time"
 )
@@ -46,17 +46,29 @@ type LockEntry struct {
 	Trust       string     `json:"trust"`
 }
 
+// JSON timestamps with a numeric offset can decode to distinct Location
+// pointers on every read. Compare instants rather than pointer identity.
+func (e LockEntry) sameRevision(other LockEntry) bool {
+	if !e.InstalledAt.Equal(other.InstalledAt) {
+		return false
+	}
+	e.InstalledAt, other.InstalledAt = time.Time{}, time.Time{}
+	return e == other
+}
+
 // Lockfile is the top-level JSON document. Entries are keyed by skill
 // name so lookups are O(1) and order on disk is stable.
 type Lockfile struct {
 	Version int                  `json:"version"`
 	Entries map[string]LockEntry `json:"entries"`
+
+	// Only the public load/edit/save API needs snapshot validation. Internal
+	// writers load and save within one exclusive root lock.
+	snapshot *[sha256.Size]byte
 }
 
 // newLockfile returns an empty lockfile at the current schema
-// version. Used internally by LoadLockfile when no file exists; also
-// exported intent for callers that want to compose entries before
-// any save (currently no such caller — kept package-private).
+// version. Used by LoadLockfile when no file exists.
 func newLockfile() *Lockfile {
 	return &Lockfile{
 		Version: CurrentLockfileVersion,
@@ -65,58 +77,108 @@ func newLockfile() *Lockfile {
 }
 
 // LoadLockfile reads <destRoot>/.lock.json. Missing file is not an
-// error — first-time install will Save() and create it. A malformed
+// error — first-time install can create it. A malformed
 // file is an error so we never silently overwrite half-broken state.
 func LoadLockfile(destRoot string) (*Lockfile, error) {
-	path := filepath.Join(destRoot, LockfileName)
-	data, err := os.ReadFile(path)
+	root, _, err := openSkillsRoot(destRoot, "", false)
+	if errors.Is(err, os.ErrNotExist) {
+		lf := newLockfile()
+		snapshot := sha256.Sum256(nil)
+		lf.snapshot = &snapshot
+		return lf, nil
+	}
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return newLockfile(), nil
-		}
-		return nil, fmt.Errorf("read lockfile %s: %w", path, err)
+		return nil, err
+	}
+	defer root.Close()
+	return loadLockfile(root)
+}
+
+func loadLockfile(root *os.Root) (*Lockfile, error) {
+	data, err := readLockfile(root)
+	if err != nil {
+		return nil, fmt.Errorf("read skill lockfile: %w", err)
 	}
 	lf := newLockfile()
-	if err := json.Unmarshal(data, lf); err != nil {
-		return nil, fmt.Errorf("parse lockfile %s: %w", path, err)
+	snapshot := sha256.Sum256(data)
+	lf.snapshot = &snapshot
+	if data != nil {
+		if err := json.Unmarshal(data, lf); err != nil {
+			return nil, fmt.Errorf("parse skill lockfile: %w", err)
+		}
 	}
 	if lf.Entries == nil {
 		lf.Entries = map[string]LockEntry{}
 	}
-	return lf, nil
+	return lf, lf.validateNames()
 }
 
-// Save writes the lockfile atomically (tempfile + rename). Caller is
-// responsible for ensuring destRoot exists.
+// A nil slice denotes absence, distinct from an invalid empty file.
+func readLockfile(root *os.Root) ([]byte, error) {
+	data, err := readRegular(root, LockfileName)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	return data, err
+}
+
+func (l *Lockfile) validateNames() error {
+	for name, entry := range l.Entries {
+		if !validSkillName(name) || name != entry.Name {
+			return fmt.Errorf("invalid skill lockfile key or name %q", name)
+		}
+	}
+	return nil
+}
+
+// Save writes the lockfile atomically (tempfile + rename). A lockfile returned
+// by LoadLockfile can only be saved if its on-disk snapshot is still current;
+// reload and reapply the intended changes after a conflict. A new, unbound
+// Lockfile explicitly replaces the document.
 func (l *Lockfile) Save(destRoot string) error {
-	if err := os.MkdirAll(destRoot, 0o700); err != nil {
+	if err := l.validateNames(); err != nil {
 		return err
 	}
-	path := filepath.Join(destRoot, LockfileName)
-	tmp, err := os.CreateTemp(destRoot, ".lock-*.tmp")
+	root, project, err := openSkillsRoot(destRoot, "", true)
 	if err != nil {
 		return err
 	}
-	tmpPath := tmp.Name()
-	defer func() {
-		// Clean up the temp file if the rename never happened.
-		if _, statErr := os.Stat(tmpPath); statErr == nil {
-			_ = os.Remove(tmpPath)
+	defer root.Close()
+	lock, err := lockSkillsRoot(root)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	if err := checkSkillsRoot(root, destRoot, "", project); err != nil {
+		return err
+	}
+	if l.snapshot != nil {
+		data, err := readLockfile(root)
+		if err != nil {
+			return fmt.Errorf("read skill lockfile: %w", err)
 		}
-	}()
-	enc := json.NewEncoder(tmp)
-	enc.SetIndent("", "  ")
-	if err := enc.Encode(l); err != nil {
-		_ = tmp.Close()
+		if (data != nil && len(data) == 0) || sha256.Sum256(data) != *l.snapshot {
+			return errors.New("skill lockfile changed since load; reload before saving")
+		}
+	}
+	return l.save(root)
+}
+
+func (l *Lockfile) save(root *os.Root) error {
+	if err := l.validateNames(); err != nil {
 		return err
 	}
-	if err := tmp.Close(); err != nil {
-		return err
+	data, err := json.MarshalIndent(l, "", "  ")
+	if err != nil {
+		return fmt.Errorf("encode skill lockfile: %w", err)
 	}
-	if err := os.Chmod(tmpPath, 0o600); err != nil {
-		return err
+	data = append(data, '\n')
+	if err := atomicWrite(root, LockfileName, data); err != nil {
+		return fmt.Errorf("save skill lockfile: %w", err)
 	}
-	return os.Rename(tmpPath, path)
+	snapshot := sha256.Sum256(data)
+	l.snapshot = &snapshot
+	return nil
 }
 
 // Set inserts or replaces an entry. Mutates the receiver in place;

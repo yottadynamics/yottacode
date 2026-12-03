@@ -28,10 +28,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/yottadynamics/yottacode/internal/memory"
 	"github.com/yottadynamics/yottacode/internal/permissions"
+	"github.com/yottadynamics/yottacode/internal/ychome"
 )
 
 // WritePathOptions configures the validator for a single tool. Build it
@@ -508,6 +510,7 @@ func DefaultDenyReadPaths(cwd string) []string {
 }
 
 func DefaultDenyPaths(cwd string) []string {
+	const approvalsDir = "skill-source-approvals"
 	out := []string{}
 	home, homeErr := os.UserHomeDir()
 	if homeErr == nil {
@@ -535,6 +538,27 @@ func DefaultDenyPaths(cwd string) []string {
 			// write/delete tools from clobbering the only copy.
 			filepath.Join(yc, "projects"),
 		)
+	}
+	// Source approvals authorize project skill refreshes. Protect the
+	// home-anchored store even when YOTTACODE_HOME is set, and deny the
+	// corresponding path under the configured root too.
+	denyApprovals := func(path string) {
+		if !slices.Contains(out, path) {
+			out = append(out, path)
+		}
+		// Match the real parent even if the approval directory does not yet
+		// exist, e.g. when HOME itself is symlinked.
+		if abs, err := filepath.Abs(path); err == nil {
+			if resolved := resolveWriteTarget(abs); resolved != abs && !slices.Contains(out, resolved) {
+				out = append(out, resolved)
+			}
+		}
+	}
+	if homeErr == nil {
+		denyApprovals(filepath.Join(home, ".yottacode", approvalsDir))
+	}
+	if path, err := ychome.Dir(approvalsDir); err == nil {
+		denyApprovals(path)
 	}
 	// When $YOTTACODE_HOME redirects the memory tree off ~/.yottacode,
 	// deny that root too (the home-anchored copy above still applies to

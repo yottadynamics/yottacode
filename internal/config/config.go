@@ -65,10 +65,7 @@ type Config struct {
 	// warning so graduated/removed feature names don't break old
 	// configs.
 	Experimental map[string]bool `toml:"experimental"`
-	// Skills carries persistent Agent Skills preferences — currently
-	// just the default-on list seeded into SkillTool.SetEnabled at
-	// session start. Absent block keeps the default-off behavior so
-	// users without preferences see today's small-prompt experience.
+	// Skills carries user-controlled Agent Skills activation preferences.
 	Skills SkillsConfig `toml:"skills"`
 	// Subagents tunes the subagent subsystem (the Agent tool + background
 	// runs). Absent block falls through to the defaults below.
@@ -407,13 +404,19 @@ func (c Config) MediaRenderTimeoutSeconds() int {
 	return DefaultMediaRenderTimeoutSeconds
 }
 
-// SkillsConfig declares persistent Agent Skills behavior. DefaultOn
-// is the set of skill names to mark as enabled when each new TUI
-// session starts (or a session is resumed). Names that don't match
-// any loaded skill produce a startup warning so a typo surfaces
-// instead of silently no-op'ing — same pattern as Experimental.
+// SkillsConfig stores legacy non-project defaults and explicit approvals.
 type SkillsConfig struct {
-	DefaultOn []string `toml:"default_on"`
+	DefaultOn []string        `toml:"default_on"`
+	Approvals []SkillApproval `toml:"approvals"`
+}
+
+// SkillApproval identifies a scope and definition. An empty digest suppresses
+// a legacy default for this scope; project approvals never use that fallback.
+type SkillApproval struct {
+	Name    string `toml:"name"`
+	Scope   string `toml:"scope"`
+	Project string `toml:"project,omitempty"`
+	Digest  string `toml:"digest,omitempty"`
 }
 
 // ThemeConfig selects the TUI color palette. Name must match a theme
@@ -1094,18 +1097,15 @@ func LoadDefault() (Config, error) {
 // none exists. Returns the resolved path either way so callers can show
 // it to the user. Idempotent — never overwrites an existing file.
 func EnsureDefault(path string) (string, error) {
-	if _, err := os.Stat(path); err == nil {
-		return path, nil
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return path, err
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return path, err
-	}
-	if err := os.WriteFile(path, []byte(DefaultsTOML), 0o644); err != nil {
-		return path, err
-	}
-	return path, nil
+	err := withConfigLock(path, func() error {
+		if _, err := os.Lstat(path); err == nil {
+			return nil
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return writeConfigFile(path, []byte(DefaultsTOML), 0o644)
+	})
+	return path, err
 }
 
 func validHTTPHeaderName(name string) bool {

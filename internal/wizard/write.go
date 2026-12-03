@@ -5,7 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
+
+	"github.com/yottadynamics/yottacode/internal/config"
 )
 
 // WriteOutcome reports what the writer actually did, so callers can
@@ -31,9 +32,10 @@ type WriteOptions struct {
 	EnvPath string
 
 	// Force=true backs up an existing config.toml to
-	// `<path>.bak-<unix-ts>` and replaces it. With Force=false the
-	// writer attempts a structural merge (existing tunables
-	// preserved; providers union'd by name).
+	// `<path>.bak-<unix-ts>` (with a suffix if needed) and replaces it.
+	// With Force=false the writer attempts a structural merge (existing
+	// tunables preserved; providers union'd by name). Both modes carry
+	// forward the current skill preferences when they can be read.
 	Force bool
 
 	// SkipEnvWrite skips the .env step entirely. Mirrors
@@ -63,22 +65,15 @@ func Apply(plan Plan, opts WriteOptions) (WriteOutcome, error) {
 		return out, fmt.Errorf("wizard: EnvPath required")
 	}
 
-	if err := os.MkdirAll(filepath.Dir(out.ConfigPath), 0o700); err != nil {
-		return out, fmt.Errorf("wizard: mkdir config dir: %w", err)
-	}
-
-	body, backupTo, err := renderConfigFile(plan, out.ConfigPath, opts.Force)
-	if err != nil {
-		return out, err
-	}
-	if backupTo != "" {
-		if err := os.Rename(out.ConfigPath, backupTo); err != nil {
-			return out, fmt.Errorf("wizard: backup config: %w", err)
+	backup, err := config.WriteSetupConfig(out.ConfigPath, opts.Force, func(merge bool) (string, error) {
+		if merge {
+			return mergeConfig(plan, out.ConfigPath)
 		}
-		out.BackupPath = backupTo
-		out.WroteBackup = true
-	}
-	if err := atomicWrite(out.ConfigPath, []byte(body), 0o644); err != nil {
+		return plan.RenderTOML(), nil
+	})
+	out.BackupPath = backup
+	out.WroteBackup = backup != ""
+	if err != nil {
 		return out, fmt.Errorf("wizard: write config: %w", err)
 	}
 	out.WroteConfig = true
@@ -97,29 +92,6 @@ func Apply(plan Plan, opts WriteOptions) (WriteOutcome, error) {
 	}
 
 	return out, nil
-}
-
-// renderConfigFile decides whether to emit a fresh file from the Plan
-// or to merge the Plan into an existing one. Returns the body to
-// write and a backup target path (non-empty only when Force=true and
-// the target file exists).
-func renderConfigFile(plan Plan, target string, force bool) (body string, backup string, err error) {
-	existed := false
-	if _, statErr := os.Stat(target); statErr == nil {
-		existed = true
-	}
-	if !existed {
-		return plan.RenderTOML(), "", nil
-	}
-	if force {
-		ts := time.Now().Unix()
-		return plan.RenderTOML(), fmt.Sprintf("%s.bak-%d", target, ts), nil
-	}
-	merged, err := mergeConfig(plan, target)
-	if err != nil {
-		return "", "", err
-	}
-	return merged, "", nil
 }
 
 // renderEnvFile decides what .env body to write. When the target
@@ -197,22 +169,8 @@ func renderEnvMap(m map[string]string) string {
 	return b.String()
 }
 
-// atomicWrite writes body to path via tmp+rename. Mode applies to the
-// final file. Caller is expected to have created the directory.
-func atomicWrite(path string, body []byte, mode os.FileMode) error {
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, body, mode); err != nil {
-		return err
-	}
-	// Reapply mode in case umask trimmed it; harmless when it didn't.
-	_ = os.Chmod(tmp, mode)
-	return os.Rename(tmp, path)
-}
-
-// atomicWriteSecret is atomicWrite for files that hold secrets:
-// permission is forced to 0600 and the rename happens after the
-// chmod so a glance during the write window can never see a
-// world-readable temp file.
+// atomicWriteSecret writes via tmp+rename with mode 0600.
+// The temp file is chmod'd before the rename.
 func atomicWriteSecret(path string, body []byte) error {
 	tmp := path + ".tmp"
 	// Open with explicit 0600; some filesystems honor mode at create

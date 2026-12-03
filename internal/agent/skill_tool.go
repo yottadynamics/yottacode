@@ -23,9 +23,8 @@ const SkillToolName = "Skill"
 // and receives the skill's full body as the tool result. The model
 // then continues the turn with the skill's guidance loaded.
 //
-// Skills are loaded once at session start (built-in + user + project,
-// project shadows user shadows built-in) and the slice is stable for
-// the session. A `/skills` reload command is a v1.1 follow-up.
+// Skills are resolved on startup (project shadows user shadows bundled).
+// The TUI can atomically replace this snapshot after a disk rescan.
 type SkillTool struct {
 	// mu guards All + enabled. The agent goroutine reads them every
 	// turn (Description/Active/Execute) while the TUI goroutine mutates
@@ -46,16 +45,34 @@ type SkillTool struct {
 	// in the current session. Nil means "all enabled" — the default
 	// for fresh sessions. Mutated by SetEnabled/Enable (driven by /skills).
 	enabled map[string]bool
+
+	// Cwd and snapshotCwd anchor project exposure across worktree switches.
+	// Cwd is wired before registration and never changed thereafter.
+	Cwd         *CwdRef
+	snapshotCwd string
 }
 
 // SetAll replaces the resolved skill universe under the write lock. The
-// install/uninstall reload path calls this from the TUI goroutine while
-// the agent goroutine may be reading All via Active(); a direct field
-// write would race that read.
+// Call Replace instead when changing definitions and activation together.
 func (t *SkillTool) SetAll(all []skills.Skill) {
 	t.mu.Lock()
 	t.All = all
 	t.mu.Unlock()
+}
+
+// Replace publishes a reloaded universe and its resolved enablement in one
+// step. Readers must never see new definitions with the previous name set.
+func (t *SkillTool) Replace(cwd string, all []skills.Skill, enabled map[string]bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.All = all
+	t.snapshotCwd = cwd
+	t.enabled = make(map[string]bool, len(enabled))
+	for name, on := range enabled {
+		if on {
+			t.enabled[name] = true
+		}
+	}
 }
 
 // SetEnabled installs the per-session enablement set. Passing nil
@@ -83,10 +100,17 @@ func (t *SkillTool) SetEnabled(names map[string]bool) {
 func (t *SkillTool) IsEnabled(name string) bool {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
-	if t.enabled == nil {
-		return true
+	if sk := skills.Find(t.All, name); sk != nil {
+		return t.skillEnabled(*sk)
 	}
-	return t.enabled[name]
+	return false
+}
+
+func (t *SkillTool) skillEnabled(sk skills.Skill) bool {
+	if sk.Source == skills.ScopeProject && t.Cwd != nil && t.Cwd.Get() != t.snapshotCwd {
+		return false
+	}
+	return t.enabled == nil || t.enabled[sk.Name]
 }
 
 // Enable marks the named skill as exposed without disturbing the
@@ -131,14 +155,9 @@ func (t *SkillTool) Disable(name string) {
 func (t *SkillTool) Active() []skills.Skill {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
-	if t.enabled == nil {
-		out := make([]skills.Skill, len(t.All))
-		copy(out, t.All)
-		return out
-	}
 	out := make([]skills.Skill, 0, len(t.All))
 	for _, sk := range t.All {
-		if t.enabled[sk.Name] {
+		if t.skillEnabled(sk) {
 			out = append(out, sk)
 		}
 	}

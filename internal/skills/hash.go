@@ -1,95 +1,180 @@
 package skills
 
-// Content-hash helper for installed-skill drift detection. Used by
-// Phase 2's `skills check` / `skills update` to tell whether the user
-// edited a skill in place — in which case the next `update` skips
-// the entry unless --force is set, so we never silently clobber
-// hand-edits.
-//
-// The hash is computed deterministically over a sorted manifest of
-// `relpath\tsha256(file)\n` lines, then sha256'd one more time. File
-// modes and timestamps are ignored — only the *content* and the *set
-// of paths* matter. The manifest-of-hashes shape means a file move
-// also flips the top hash (the path changes), which is what we want
-// for "did the user edit this skill" detection.
-
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
-	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 )
 
-// HashInstalledDir produces a stable "sha256:HEXLOWER" identifier
-// for the on-disk skill at dir. The lockfile is excluded from the
-// manifest (the lockfile sits one level up from per-skill dirs, but
-// we belt-and-suspenders this so a future colocation never breaks
-// the hash) and so are any dot-prefixed staging dirs that Install
-// may have crashed mid-flight and left behind.
-func HashInstalledDir(dir string) (string, error) {
-	type fileHash struct {
-		Rel  string
-		Hash string
+const (
+	skillHashPrefix        = "sha256-v2:"
+	projectSkillHashPrefix = "sha256-git-v1:"
+)
+
+const legacySkillHashMessage = "legacy skill fingerprint does not cover hidden files or execute bits; review the source and reinstall to record a new baseline"
+
+func obsoleteLockHashNote(hash string, scope Scope) string {
+	if isLegacySkillHash(hash) {
+		return legacySkillHashMessage
 	}
-	var files []fileHash
-	err := filepath.Walk(dir, func(p string, info os.FileInfo, err error) error {
-		if err != nil {
-			return err
-		}
-		if info.IsDir() {
-			// Skip hidden dirs at any depth — covers stray staging
-			// dirs (.staging-*) that may have been orphaned by an
-			// earlier crashed install.
-			if p != dir && strings.HasPrefix(filepath.Base(p), ".") {
-				return filepath.SkipDir
+	if scope == ScopeProject && strings.HasPrefix(hash, skillHashPrefix) {
+		return "project fingerprint includes metadata not preserved by Git; review the source and reinstall to record a new baseline"
+	}
+	return ""
+}
+
+// Legacy hashes omitted hidden entries and execute bits. They cannot establish
+// a clean baseline or be promoted to the current format without fresh review.
+func isLegacySkillHash(hash string) bool {
+	return strings.HasPrefix(hash, "sha256:")
+}
+
+// HashInstalledDir computes the strict fingerprint, including hidden and
+// empty directories. The management lockfile and staging dirs live alongside
+// dir, not inside it; a similarly named entry inside dir is skill content.
+func HashInstalledDir(dir string) (string, error) {
+	h, err := fingerprintDir(dir)
+	return h.strict, err
+}
+
+type bundleEntry struct {
+	kind   byte // 'd' for directories, 'f' for regular files
+	exec   fs.FileMode
+	digest [sha256.Size]byte
+}
+
+type bundleHashes struct {
+	strict  string // local activation and publication integrity
+	project string // shared lockfile baseline
+}
+
+func (h bundleHashes) lockHash(scope Scope) string {
+	if scope == ScopeProject {
+		return h.project
+	}
+	return h.strict
+}
+
+// projectEntry projects a validated bundle entry onto the metadata Git
+// preserves for regular files. The walk still validates every entry.
+func projectEntry(entry bundleEntry) (bundleEntry, bool) {
+	entry.exec &= 0o100
+	return entry, entry.kind == 'f'
+}
+
+func hashInstalled(root *os.Root) (string, error) {
+	h, err := fingerprintBundle(root)
+	return h.strict, err
+}
+
+func fingerprintDir(dir string) (bundleHashes, error) {
+	root, err := openSkillDir(dir)
+	if err != nil {
+		return bundleHashes{}, err
+	}
+	defer root.Close()
+	return fingerprintBundle(root)
+}
+
+func fingerprintBundle(root *os.Root) (bundleHashes, error) {
+	type record struct {
+		path string
+		bundleEntry
+	}
+	var entries []record
+	err := walkBundle(root, "", func(rel string, entry bundleEntry, f *os.File) error {
+		if f != nil {
+			digest, _, err := bundleDigest(f)
+			if err != nil {
+				return err
 			}
-			return nil
+			entry.digest = digest
 		}
-		base := filepath.Base(p)
-		if base == LockfileName || strings.HasPrefix(base, ".") {
-			return nil
-		}
-		rel, err := filepath.Rel(dir, p)
-		if err != nil {
-			return err
-		}
-		// Normalize to forward slashes so the hash is stable across
-		// platforms. Linux + macOS use `/` already, but the
-		// portability-beats-single-OS-depth memory means we never
-		// produce diverging hashes for the same content on different
-		// hosts.
-		rel = filepath.ToSlash(rel)
-		h, err := hashFile(p)
-		if err != nil {
-			return err
-		}
-		files = append(files, fileHash{Rel: rel, Hash: h})
+		entries = append(entries, record{rel, entry})
 		return nil
 	})
 	if err != nil {
-		return "", err
+		return bundleHashes{}, err
 	}
-	sort.Slice(files, func(i, j int) bool { return files[i].Rel < files[j].Rel })
-	top := sha256.New()
-	for _, f := range files {
-		fmt.Fprintf(top, "%s\t%s\n", f.Rel, f.Hash)
+	slices.SortFunc(entries, func(a, b record) int { return cmp.Compare(a.path, b.path) })
+	strict, project := sha256.New(), sha256.New()
+	io.WriteString(strict, "skill-bundle-v2\x00")
+	io.WriteString(project, "skill-bundle-git-v1\x00")
+	for _, entry := range entries {
+		// NUL cannot occur in a path. The rest of a record is fixed-width
+		// for its kind, so tabs, newlines and arbitrary path bytes are safe.
+		io.WriteString(strict, entry.path)
+		strict.Write([]byte{0, entry.kind, byte(entry.exec)})
+		if entry.kind == 'f' {
+			strict.Write(entry.digest[:])
+		}
+		if gitEntry, ok := projectEntry(entry.bundleEntry); ok {
+			io.WriteString(project, entry.path)
+			project.Write([]byte{0, gitEntry.kind, byte(gitEntry.exec)})
+			project.Write(gitEntry.digest[:])
+		}
 	}
-	return "sha256:" + hex.EncodeToString(top.Sum(nil)), nil
+	return bundleHashes{
+		strict:  skillHashPrefix + hex.EncodeToString(strict.Sum(nil)),
+		project: projectSkillHashPrefix + hex.EncodeToString(project.Sum(nil)),
+	}, nil
 }
 
-func hashFile(p string) (string, error) {
-	f, err := os.Open(p)
+// walkBundle shares the entry and mode rules between hashing and preview. The
+// visitor receives a verified open descriptor for regular files only, valid
+// until the visitor returns. Root/wrapper permissions are not bundle metadata.
+func walkBundle(dir *os.Root, prefix string, visit func(string, bundleEntry, *os.File) error) error {
+	entries, err := readDir(dir)
 	if err != nil {
-		return "", err
+		return err
 	}
-	defer f.Close()
+	for _, e := range entries {
+		name := e.Name()
+		rel := filepath.ToSlash(filepath.Join(prefix, name))
+		if e.IsDir() {
+			child, err := childDir(dir, name, false)
+			if err != nil {
+				return err
+			}
+			info, err := child.Stat(".")
+			if err == nil {
+				err = visit(rel, bundleEntry{kind: 'd', exec: info.Mode() & 0o111}, nil)
+			}
+			if err == nil {
+				err = walkBundle(child, rel, visit)
+			}
+			child.Close()
+			if err != nil {
+				return err
+			}
+			continue
+		}
+		f, err := openRegular(dir, name)
+		if err != nil {
+			return err
+		}
+		info, err := f.Stat()
+		if err == nil {
+			err = visit(rel, bundleEntry{kind: 'f', exec: info.Mode() & 0o111}, f)
+		}
+		f.Close()
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func bundleDigest(r io.Reader) ([sha256.Size]byte, int64, error) {
 	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(h.Sum(nil)), nil
+	n, err := io.Copy(h, r)
+	var digest [sha256.Size]byte
+	h.Sum(digest[:0])
+	return digest, n, err
 }

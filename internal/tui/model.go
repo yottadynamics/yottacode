@@ -1369,7 +1369,7 @@ func New(parent context.Context, c Config) Model {
 		subagentInbox:          newBackgroundDoneInbox(),
 		banneredSubagentDone:   map[string]bool{},
 		customSlash:            buildCustomSlash(c.CustomCommands),
-		skillSlash:             buildSkillSlash(c.Skills),
+		skillSlash:             initialSkillSlash(c.Skills, c.SkillTool),
 		skills:                 c.Skills,
 		skillTool:              c.SkillTool,
 		sess:                   c.Session,
@@ -2837,6 +2837,9 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case skillsMenuUpdateDoneMsg:
 		return handleSkillsMenuUpdateDone(m, msg)
+
+	case skillsReportMsg:
+		return handleSkillsReport(m, msg)
 
 	case loopTickMsg:
 		// The /loop heartbeat targets one active local loop. Drop stale ticks from
@@ -6493,6 +6496,9 @@ func (m Model) handleAgentEvent(ev agent.Event) (tea.Model, tea.Cmd) {
 		// would put a git subprocess on the event path. m.cwd still
 		// updates, so the literal-cwd arm of the scope match follows.
 		m.cwd = e.NewCwd
+		if m.skillTool != nil {
+			m = reloadSkillsRegistry(m)
+		}
 		// File candidates are relative to cwd; never reuse entries from a
 		// previous checkout after enter_worktree/exit_worktree.
 		m.filePaletteEntries = nil

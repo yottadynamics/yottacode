@@ -8,12 +8,13 @@ package main
 import (
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/spf13/cobra"
-	"golang.org/x/term"
 
 	"github.com/yottadynamics/yottacode/internal/skills"
+	"github.com/yottadynamics/yottacode/internal/usercmd"
 )
 
 func newSkillsCmd() *cobra.Command {
@@ -32,6 +33,8 @@ func newSkillsCmd() *cobra.Command {
   check [name]       compare installed bytes against ~/.yottacode/skills/.lock.json
   update [name]      re-fetch installed skills from their recorded source
   catalog refresh    refresh the offline official catalog metadata cache
+  enable <name>...   approve the selected definitions for future sessions
+  disable <name>...  revoke approval for the selected definitions
   new <slug>         scaffold a starter SKILL.md under ~/.yottacode/skills/<slug>/
   validate <path>    parse a SKILL.md (or skill dir) and report errors`,
 		Args: cobra.NoArgs,
@@ -44,6 +47,8 @@ func newSkillsCmd() *cobra.Command {
 		newSkillsCheckCmd(),
 		newSkillsUpdateCmd(),
 		newSkillsCatalogCmd(),
+		newSkillsEnableCmd(),
+		newSkillsDisableCmd(),
 		newSkillsNewCmd(),
 		newSkillsValidateCmd(),
 	)
@@ -51,7 +56,7 @@ func newSkillsCmd() *cobra.Command {
 }
 
 func newSkillsInstallCmd() *cobra.Command {
-	var force bool
+	var force, project bool
 	c := &cobra.Command{
 		Use:   "install <source>",
 		Short: "Install a SKILL.md from official/<name>, a local path, URL, or GitHub shorthand",
@@ -74,39 +79,120 @@ Accepted source shapes:
 
 Refuses to overwrite an existing install unless --force is set.
 
+With --project the skill goes into <cwd>/.yottacode/skills/ instead, so it
+can be committed and shared with the team. Project skills take precedence
+over user and bundled skills of the same name.
+
 Official and local-path installs are enabled for future sessions
-automatically (written into config.toml's [skills] default_on).
+automatically for the installed definition. Project approvals apply only
+to this project and these contents.
 GitHub/URL installs stay disabled until you review and enable them
-via /skills in a session — they may carry scripts you haven't seen.`,
+via skills enable or /skills enable — they may carry scripts you haven't seen.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			res, err := skills.Install(skills.InstallOptions{
-				Source: args[0],
-				Force:  force,
-			})
+			cwd, err := os.Getwd()
 			if err != nil {
 				return err
 			}
-			fmt.Fprintf(cmd.OutOrStdout(), "installed %s (%s) at %s\n",
-				res.Skill.Name, res.SourceType, res.Dir)
+			opts := skills.InstallOptions{Source: args[0], Force: force}
+			if project {
+				opts.Scope, opts.Cwd = skills.ScopeProject, cwd
+			}
+			res, err := skills.Install(opts)
+			if err != nil {
+				return err
+			}
+			label := string(res.SourceType)
+			if res.Skill.Source == skills.ScopeProject {
+				label += ", project scope"
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "installed %s (%s) at %s\n", res.Skill.Name, label, res.Dir)
 			for _, w := range res.Warnings {
 				fmt.Fprintf(cmd.ErrOrStderr(), "warning: %s\n", w)
 			}
-			switch res.SourceType {
-			case skills.SourceOfficial, skills.SourceLocal:
-				if err := skills.EnableDefaultOn(res.Skill.Name); err != nil {
-					fmt.Fprintf(cmd.ErrOrStderr(), "warning: enable for future sessions: %s\n", err)
-				} else {
-					fmt.Fprintf(cmd.OutOrStdout(), "enabled for future sessions ([skills] default_on in config.toml)\n")
-				}
-			default:
-				fmt.Fprintf(cmd.OutOrStdout(), "not enabled — open a session and run /skills to review and enable it\n")
+			if len(res.Scripts) > 0 {
+				fmt.Fprintf(cmd.OutOrStdout(), "contains %d script(s) the agent can run: %s\n",
+					len(res.Scripts), strings.Join(res.Scripts, ", "))
+			}
+			if err := skills.RecordInstall(cwd, res); err != nil {
+				fmt.Fprintf(cmd.ErrOrStderr(), "warning: save activation preference: %s\n", err)
+			} else if usercmd.Reserved[res.Skill.Name] {
+				fmt.Fprintln(cmd.OutOrStdout(), "not enabled — the name is reserved")
+			} else if skills.AutoEnableInstall(res) {
+				fmt.Fprintf(cmd.OutOrStdout(), "enabled for future sessions when this %s definition is the one loaded\n", res.Skill.Source)
+			} else {
+				fmt.Fprintf(cmd.OutOrStdout(), "not enabled — review the installed %s definition before enabling it\n", res.Skill.Source)
 			}
 			return nil
 		},
 	}
 	c.Flags().BoolVarP(&force, "force", "f", false, "Overwrite an existing skill of the same name")
+	c.Flags().BoolVar(&project, "project", false, "Install into <cwd>/.yottacode/skills (committable, shared with the team) instead of ~/.yottacode/skills")
 	return c
+}
+
+// scopeRootFor resolves the --project flag to the scope and destination
+// for check and update.
+func scopeRootFor(project bool) (string, skills.Scope, error) {
+	scope := skills.ScopeUser
+	cwd := ""
+	if project {
+		scope = skills.ScopeProject
+		var err error
+		if cwd, err = os.Getwd(); err != nil {
+			return "", "", err
+		}
+	}
+	root, err := skills.ScopeRoot(scope, cwd)
+	return root, scope, err
+}
+
+// skillNameCompletion offers loaded skill names for shell completion of
+// commands whose positional args are skill names.
+func skillNameCompletion(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+	cwd, err := os.Getwd()
+	if err != nil {
+		return nil, cobra.ShellCompDirectiveNoFileComp
+	}
+	res, err := skills.LoadAll(cwd, usercmd.Reserved)
+	if err != nil {
+		return nil, cobra.ShellCompDirectiveNoFileComp
+	}
+	return completeSkillNames(res.Skills, args, toComplete), cobra.ShellCompDirectiveNoFileComp
+}
+
+// uninstallSkillNameCompletion searches only the scope uninstall will touch.
+func uninstallSkillNameCompletion(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+	if len(args) > 0 {
+		return nil, cobra.ShellCompDirectiveNoFileComp
+	}
+	scope := skills.ScopeUser
+	cwd := ""
+	if project, _ := cmd.Flags().GetBool("project"); project {
+		var err error
+		cwd, err = os.Getwd()
+		if err != nil {
+			return nil, cobra.ShellCompDirectiveNoFileComp
+		}
+		scope = skills.ScopeProject
+	}
+	res, err := skills.LoadScoped(cwd, scope)
+	if err != nil {
+		return nil, cobra.ShellCompDirectiveNoFileComp
+	}
+	return completeSkillNames(res.Skills, args, toComplete), cobra.ShellCompDirectiveNoFileComp
+}
+
+func completeSkillNames(loaded []skills.Skill, args []string, toComplete string) []string {
+	var out []string
+	for _, sk := range loaded {
+		if slices.Contains(args, sk.Name) || !strings.HasPrefix(sk.Name, toComplete) {
+			continue
+		}
+		out = append(out, sk.Name+"\t"+string(sk.Source))
+	}
+	slices.Sort(out)
+	return out
 }
 
 // truncateRunes returns at most n runes of s, suffixed with "…" when
@@ -127,75 +213,19 @@ func truncateRunes(s string, n int) string {
 	return string(r[:n-1]) + "…"
 }
 
-func newSkillsListCmd() *cobra.Command {
-	return &cobra.Command{
-		Use:   "list",
-		Short: "List every loaded skill (built-in + user + project)",
-		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			cwd, err := os.Getwd()
-			if err != nil {
-				return err
-			}
-			res, err := skills.LoadAll(cwd, nil)
-			if err != nil {
-				return err
-			}
-			for _, w := range res.Warnings {
-				fmt.Fprintf(cmd.ErrOrStderr(), "warning: %s\n", w)
-			}
-			out := cmd.OutOrStdout()
-			if len(res.Skills) == 0 {
-				fmt.Fprintln(out, "(no skills found)")
-				return nil
-			}
-			maxName := 4
-			for _, sk := range res.Skills {
-				if l := len(sk.Name); l > maxName {
-					maxName = l
-				}
-			}
-			// Column width budget: when stdout is a TTY, truncate the
-			// description so each row fits one line — the previous
-			// uncapped print soft-wrapped mid-word in narrow
-			// terminals and broke the column alignment for every
-			// subsequent skill. Piped output (CI, `| grep`,
-			// scripting) keeps full descriptions so callers can
-			// still match against the full text.
-			descMax := 0
-			if w, _, err := term.GetSize(int(os.Stdout.Fd())); err == nil && term.IsTerminal(int(os.Stdout.Fd())) {
-				// Layout: <name> <2sp> <source padded to 9> <2sp> <description>
-				const layoutOverhead = 2 + 9 + 2
-				descMax = w - maxName - layoutOverhead
-				if descMax < 20 {
-					// Very narrow terminal — skip truncation rather
-					// than render near-empty descriptions.
-					descMax = 0
-				}
-			}
-			for _, sk := range res.Skills {
-				desc := sk.Description
-				if descMax > 0 {
-					desc = truncateRunes(desc, descMax)
-				}
-				fmt.Fprintf(out, "%-*s  %-9s  %s\n", maxName, sk.Name, sk.Source, desc)
-			}
-			return nil
-		},
-	}
-}
-
 func newSkillsShowCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "show <name>",
-		Short: "Print the body of a loaded skill",
+		Short: "Print a loaded skill's metadata and body",
 		Args:  cobra.ExactArgs(1),
+
+		ValidArgsFunction: skillNameCompletion,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cwd, err := os.Getwd()
 			if err != nil {
 				return err
 			}
-			res, err := skills.LoadAll(cwd, nil)
+			res, err := skills.LoadAll(cwd, usercmd.Reserved)
 			if err != nil {
 				return err
 			}
@@ -217,16 +247,14 @@ func newSkillsShowCmd() *cobra.Command {
 func renderSkillShow(sk skills.Skill) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# %s\n_%s — %s_\n\n", sk.Name, sk.Source, sk.SourcePath)
-	if author := strings.TrimSpace(sk.Metadata["author"]); author != "" {
-		fmt.Fprintf(&b, "Author: %s\n", author)
+	lines := sk.DetailLines()
+	for _, l := range lines {
+		b.WriteString(l)
+		b.WriteByte('\n')
 	}
-	if src := strings.TrimSpace(sk.Metadata["source-url"]); src != "" {
-		fmt.Fprintf(&b, "Source: %s\n", src)
-	}
-	// Trailing newline before the body when any metadata was
-	// rendered, so the body's `#` heading visually separates from
-	// the metadata block.
-	if b.Len() > len("# "+sk.Name+"\n_"+string(sk.Source)+" — "+sk.SourcePath+"_\n\n") {
+	// Blank line before the body when any metadata was rendered, so the
+	// body's `#` heading visually separates from the metadata block.
+	if len(lines) > 0 {
 		b.WriteByte('\n')
 	}
 	b.WriteString(sk.Body)
@@ -235,24 +263,39 @@ func renderSkillShow(sk skills.Skill) string {
 }
 
 func newSkillsUninstallCmd() *cobra.Command {
+	var project bool
 	c := &cobra.Command{
 		Use:     "uninstall <name>",
 		Aliases: []string{"remove", "rm"},
-		Short:   "Remove a user-installed skill",
-		Long: `Uninstall scopes to ~/.yottacode/skills/ only. Built-in skills are
-embedded in the binary and cannot be removed; project-scope skills
-under .yottacode/skills/ are committed source — remove them via git
-or rm directly.`,
-		Args: cobra.ExactArgs(1),
+		Short:   "Remove an installed skill",
+		Long: `Uninstall removes a skill from ~/.yottacode/skills/. Built-in skills
+are embedded in the binary and cannot be removed.
+
+Project-scope skills (<cwd>/.yottacode/skills/) are usually committed
+source, so they are only removed when you pass --project explicitly.`,
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: uninstallSkillNameCompletion,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			path, err := skills.Uninstall(args[0])
+			cwd, err := os.Getwd()
+			if err != nil {
+				return err
+			}
+			scope := skills.ScopeUser
+			if project {
+				scope = skills.ScopeProject
+			}
+			path, err := skills.UninstallScoped(args[0], scope, cwd)
 			if err != nil {
 				return err
 			}
 			fmt.Fprintf(cmd.OutOrStdout(), "removed %s\n", path)
+			if err := skills.ForgetActivation(cwd, args[0], scope); err != nil {
+				fmt.Fprintf(cmd.ErrOrStderr(), "warning: scrub activation preference: %s\n", err)
+			}
 			return nil
 		},
 	}
+	c.Flags().BoolVar(&project, "project", false, "Remove from <cwd>/.yottacode/skills instead of ~/.yottacode/skills")
 	return c
 }
 
@@ -261,7 +304,8 @@ or rm directly.`,
 // invoked with a name that doesn't exist; per-skill modified/orphan
 // statuses are reported but don't fail the command.
 func newSkillsCheckCmd() *cobra.Command {
-	return &cobra.Command{
+	var project, remote bool
+	c := &cobra.Command{
 		Use:   "check [name]",
 		Short: "Check installed skills for drift from the lockfile",
 		Long: `Compare each installed skill's current bytes to the hash recorded
@@ -272,11 +316,24 @@ in ~/.yottacode/skills/.lock.json. Reports:
   missing-lock        installed but not tracked (reinstall to record)
   orphaned-lock       lockfile entry exists but the dir is gone
   hash-error          couldn't read the installed dir
+  unapproved-source   project lockfile source has no matching local approval
 
-With no name argument, every tracked + installed skill is checked.`,
-		Args: cobra.MaximumNArgs(1),
+With no name argument, every tracked + installed skill is checked.
+
+By default the check is offline. With --remote, each tracked skill is also
+re-fetched from its recorded source into a scratch directory and compared;
+a skill whose upstream differs is annotated "(update available)" — run
+'yottacode skills update' to apply it. Nothing installed is modified.
+
+--project checks <cwd>/.yottacode/skills instead of ~/.yottacode/skills.`,
+		Args:              cobra.MaximumNArgs(1),
+		ValidArgsFunction: skillNameCompletion,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			opts := skills.CheckOptions{}
+			root, scope, err := scopeRootFor(project)
+			if err != nil {
+				return err
+			}
+			opts := skills.CheckOptions{Scope: scope, DestRoot: root, Remote: remote}
 			if len(args) == 1 {
 				opts.Name = args[0]
 			}
@@ -286,7 +343,7 @@ With no name argument, every tracked + installed skill is checked.`,
 			}
 			out := cmd.OutOrStdout()
 			if len(results) == 0 {
-				fmt.Fprintln(out, "(no user-installed skills)")
+				fmt.Fprintln(out, "(no installed skills)")
 				return nil
 			}
 			maxName := 4
@@ -297,10 +354,57 @@ With no name argument, every tracked + installed skill is checked.`,
 			}
 			for _, r := range results {
 				line := fmt.Sprintf("%-*s  %s", maxName, r.Name, r.Status)
-				if r.Error != "" {
-					line += "  (" + r.Error + ")"
+				if note := r.Note(); note != "" {
+					line += "  (" + note + ")"
 				}
 				fmt.Fprintln(out, line)
+			}
+			return nil
+		},
+	}
+	c.Flags().BoolVar(&project, "project", false, "Check <cwd>/.yottacode/skills instead of ~/.yottacode/skills")
+	c.Flags().BoolVar(&remote, "remote", false, "Also compare each tracked skill with its upstream source (network)")
+	return c
+}
+
+func newSkillsEnableCmd() *cobra.Command { return newSkillsToggleCmd(true) }
+
+func newSkillsDisableCmd() *cobra.Command { return newSkillsToggleCmd(false) }
+
+func newSkillsToggleCmd(on bool) *cobra.Command {
+	verb := "disable"
+	short := "Stop enabling the selected skill definitions in new sessions"
+	if on {
+		verb = "enable"
+		short = "Approve the selected skill definitions for new sessions"
+	}
+	return &cobra.Command{
+		Use:               verb + " <name>...",
+		Short:             short,
+		Args:              cobra.MinimumNArgs(1),
+		ValidArgsFunction: skillNameCompletion,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cwd, err := os.Getwd()
+			if err != nil {
+				return err
+			}
+			res, err := skills.LoadAll(cwd, usercmd.Reserved)
+			if err != nil {
+				return err
+			}
+			changes := make([]skills.ActivationChange, 0, len(args))
+			for _, name := range args {
+				changes = append(changes, skills.ActivationChange{Skill: skills.Find(res.Skills, name), Name: name, On: on})
+			}
+			if err := skills.SetActivation(cwd, changes); err != nil {
+				return err
+			}
+			for _, change := range changes {
+				if change.Skill != nil {
+					fmt.Fprintf(cmd.OutOrStdout(), "%sd %s (%s) for future sessions\n", verb, change.Name, change.Skill.Source)
+				} else {
+					fmt.Fprintf(cmd.OutOrStdout(), "cleared stale activation for %s\n", change.Name)
+				}
 			}
 			return nil
 		},
@@ -389,7 +493,7 @@ func newSkillsCatalogCmd() *cobra.Command {
 // otherwise updates just the named one. --force overrides the
 // user-modified skip so an edited install can be reset to upstream.
 func newSkillsUpdateCmd() *cobra.Command {
-	var force bool
+	var force, dryRun, diff, project bool
 	c := &cobra.Command{
 		Use:   "update [name]",
 		Short: "Re-fetch installed skills from their recorded source",
@@ -398,18 +502,32 @@ installer for each entry against its originally-recorded source.
 
 By default skips any skill whose on-disk hash diverges from the
 lockfile's recorded hash (so a hand-edit isn't silently overwritten);
-pass --force to overwrite anyway.
+pass --force to overwrite edits already present. Edits detected during the fetch
+are preserved even with --force. With --dry-run, nothing is changed:
+each source is fetched into a scratch directory and compared, so you can
+see what an update would do first. Add --diff to preview available changes
+in detail; --diff requires --dry-run. --project targets
+<cwd>/.yottacode/skills instead of ~/.yottacode/skills.
 
 Reports per skill:
 
   updated                 new bytes differ from what was installed
   unchanged               re-fetched, byte-identical
+  update-available        --dry-run only: upstream differs from the install
   skipped-user-modified   on-disk hash diverges; --force to overwrite
   skipped-no-lockfile     skill has no lockfile entry (pre-Phase 2)
   error                   refetch failed`,
-		Args: cobra.MaximumNArgs(1),
+		Args:              cobra.MaximumNArgs(1),
+		ValidArgsFunction: skillNameCompletion,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			opts := skills.UpdateOptions{Force: force}
+			if diff && !dryRun {
+				return fmt.Errorf("--diff requires --dry-run")
+			}
+			root, scope, err := scopeRootFor(project)
+			if err != nil {
+				return err
+			}
+			opts := skills.UpdateOptions{Scope: scope, DestRoot: root, Force: force, DryRun: dryRun, Diff: diff}
 			if len(args) == 1 {
 				opts.Name = args[0]
 			}
@@ -428,16 +546,32 @@ Reports per skill:
 					maxName = l
 				}
 			}
+			var failed []string
 			for _, r := range results {
 				line := fmt.Sprintf("%-*s  %s", maxName, r.Name, r.Status)
 				if r.Message != "" {
 					line += "  (" + r.Message + ")"
 				}
 				fmt.Fprintln(out, line)
+				if r.Diff != "" {
+					fmt.Fprintln(out, r.Diff)
+				}
+				if r.Status == skills.UpdateError {
+					failed = append(failed, r.Name)
+				}
+			}
+			if len(failed) > 0 {
+				// The report above has the per-skill details; main prints the summary.
+				cmd.SilenceUsage = true
+				cmd.SilenceErrors = true
+				return fmt.Errorf("skill update failed for %s", strings.Join(failed, ", "))
 			}
 			return nil
 		},
 	}
 	c.Flags().BoolVarP(&force, "force", "f", false, "Overwrite user-modified installs")
+	c.Flags().BoolVarP(&dryRun, "dry-run", "n", false, "Report what would change without modifying anything")
+	c.Flags().BoolVar(&diff, "diff", false, "Preview available changes in detail (requires --dry-run)")
+	c.Flags().BoolVar(&project, "project", false, "Update <cwd>/.yottacode/skills instead of ~/.yottacode/skills")
 	return c
 }
