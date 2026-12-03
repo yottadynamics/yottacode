@@ -58,6 +58,12 @@ func LoadAll(cwd string, validToolNames map[string]bool) (LoadResult, error) {
 		add(c)
 	}
 
+	for _, c := range res.Configs {
+		if len(c.UnknownKeys) > 0 {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("agent %q (%s) has unknown frontmatter key(s) %s — ignored (known: name, description, tools, disallowed_tools, model, background, max_iterations)",
+				c.Name, c.Source, strings.Join(c.UnknownKeys, ", ")))
+		}
+	}
 	if validToolNames != nil {
 		res.Warnings = append(res.Warnings, validateToolAllowlists(res.Configs, validToolNames)...)
 	}
@@ -128,7 +134,7 @@ func validateToolAllowlists(configs []AgentConfig, valid map[string]bool) []stri
 		}
 		kept := configs[i].Tools[:0]
 		for _, name := range configs[i].Tools {
-			if valid[name] {
+			if valid[name] || strings.HasSuffix(name, "*") {
 				kept = append(kept, name)
 				continue
 			}

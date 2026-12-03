@@ -941,6 +941,30 @@ func (t *DispatchTool) buildWorktreeChildRegistry(cfg *subagents.AgentConfig, cw
 		MediaRenderTimeout:     t.MediaRenderTimeout,
 		CommitTrailer:          t.CommitTrailer,
 	})
+	// Session-scoped extras the core cwd-bound set deliberately omits. Without
+	// these an allowlist naming them (implement/test/docs/review list
+	// fetch_url, implement/test list consult_advisor) would silently resolve to
+	// nothing in a worktree worker. Only stateless tools are shared; todo_write
+	// gets the worker its OWN plan store (below) because the parent's would be
+	// overwritten by it. Unattended (background)
+	// workers get none of them — the background policy denies network and
+	// advisor calls anyway, so registering them would only invite wasted calls.
+	if !background && t.Agent != nil {
+		if t.Agent.ParentRegistry != nil {
+			for _, name := range []string{"fetch_url", "web_search"} {
+				if tool, ok := t.Agent.ParentRegistry.Get(name); ok {
+					core.Register(tool)
+				}
+			}
+		}
+		if adv := t.Agent.advisorTool(); adv != nil {
+			core.Register(adv)
+		}
+	}
+	// A private plan store: a worker can track its own steps, and the parent's
+	// plan is untouched. The loop's TodoUpdate for it lands on the worker's
+	// own event stream (transcript), never the parent's plan card.
+	core.Register(&TodoWriteTool{Store: NewPlanStore()})
 	out := NewRegistry()
 	for _, tool := range core.Tools() {
 		if cfg.ToolAllowed(tool.Name()) {

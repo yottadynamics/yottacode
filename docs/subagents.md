@@ -14,17 +14,17 @@ tool is exposed to the parent model; the model dispatches by
 
 ## Built-in agents
 
-Nine agent types ship with the binary:
+Thirteen agent types ship with the binary:
 
 | Name | Tools | Purpose |
 | --- | --- | --- |
 | `general-purpose` | inherited parent tools, excluding delegation and plan-boundary tools | Answer open-ended questions. It cannot delegate further; write access depends on the inherited runtime policy. |
 | `Explore` | read-only file/git tools + LSP; Code Map when enabled | Fast semantic/indexed code navigation with targeted text search as fallback. |
 | `Plan` | Explore's tools + `todo_write` | Investigate semantically, then produce a written implementation plan ending with a `### Critical Files for Implementation` trailer. |
-| `verification` | Explore's tools + `run_bash` | Adversarially verify a change: run builds / tests / probes, try to break it, end with a `VERDICT: PASS\|FAIL\|PARTIAL` line. Runs foreground by default in standalone `Agent` calls because it needs `run_bash`; use foreground when command execution is required. |
+| `verification` | Explore's tools + `run_tests` + `run_bash` | Adversarially verify a change: run builds / tests / probes, try to break it, end with a `VERDICT: PASS\|FAIL\|PARTIAL` line. Runs foreground by default in standalone `Agent` calls because it needs `run_bash`; use foreground when command execution is required. |
 | `implement` | read + full write set + `run_tests` + `run_bash` | Build one well-scoped component end-to-end, staying inside its owned files. Write-capable; in a sandboxed background `dispatch` worker it runs in an isolated worktree with owned-file enforcement and may run shell/tests inside the worker sandbox; host-executing workers deny those commands. |
 | `test` | read + write + `run_tests` + `run_bash` | Write/update and run tests for a component, owning the test files only. Write-capable; sandboxed background `dispatch` workers may run shell/tests inside the worker sandbox, while host-executing workers deny them and must report the verification gap. |
-| `docs` | read + `write_file`/`edit_file` + git read + `fetch_url` | Update documentation and comments for a change, owning the doc files only. Write-capable; in `dispatch` fan-out it runs in an isolated background worktree. |
+| `docs` | read + `write_file`/`edit_file`/`edit_anchored` + git diff/log/show + `fetch_url` | Update documentation and comments for a change, owning the doc files only. Write-capable; in `dispatch` fan-out it runs in an isolated background worktree. |
 | `review` | read-only (Explore's tools + more git read) | Read-only critique of a diff — findings ranked by severity (file:line + scenario). Cannot edit; complements `verification`. Foreground. |
 | `code-verifier` | read-only code/navigation, git-read, LSP, and Code Map tools listed in its definition | Read-only adversarial check of exactly one review finding: given one `file:line` + claim, try to refute it from the code, end with `VERDICT: PASS\|FAIL\|PARTIAL`. It does not re-review the whole diff. Foreground; used by `/code-review`'s verification pass. |
 | `research-planner` | `todo_write` only | Splits one query into ≤ N independent research questions and returns a JSON object. Used by `/deep-research`; see [deep-research.md](deep-research.md). |
@@ -212,7 +212,8 @@ Fields:
 
 - `name` (required) — letters/digits/underscore/hyphen, max 64 chars. Used directly as `subagent_type` in tool calls.
 - `description` (required) — one line shown to the parent model in the `Agent` tool schema.
-- `tools` (optional) — allowlist of tool names. Defaults to "inherit all parent tools (minus `Agent` itself)". Use `*` or `["*"]` to be explicit.
+- `tools` (optional) — allowlist of tool names. Defaults to "inherit all parent tools (minus `Agent` itself)". Use `*` or `["*"]` to be explicit. Entries may be exact names, a trailing-`*` prefix wildcard (`lsp_*`), or a `@group` that expands to a bundle: `@read` (file read/search/list), `@lsp-nav` (read-only LSP), `@code-map` (Code Map queries), `@write` (file mutation), `@git` (every `git_*` tool). The stock definitions use groups so their lists don't drift apart.
+- `disallowed_tools` (optional) — tools to remove from whatever `tools` (or inherit-all) grants; same name/wildcard/`@group` syntax, and it always wins. `disallowed_tools: [@git]` makes "everything except git" without listing the rest. This narrows the *tool surface*; it is not a per-agent permission-rule set — approvals still follow the parent's `permissions.json`.
 - `model` (optional) — adapter model override for this agent. Honored when
   cache-safe task routing is enabled (`[router].mode` = `manual` or `auto`) and
   the model name resolves successfully. An unknown or unconfigured name falls
@@ -228,6 +229,7 @@ Fields:
   explicitly requests otherwise. Dispatch may use the preference for fan-out.
   In oneshot/noninteractive sessions, `run_in_background:true` is rejected;
   retry without it to run foreground.
+- Any other key is ignored and produces a load-time warning (catches typos such as `max_iteration:`).
 - Body — the agent's system prompt. Be specific about what the parent should expect back.
 
 Unknown tool names in `tools:` emit a startup warning and are silently
@@ -267,6 +269,26 @@ The `Agent` tool accepts `run_in_background: true`:
   `run_in_background:true` with an error — retry without the flag to run
   foreground.) Foreground delegation is still the stable surface when the
   parent needs the answer in the same turn.
+
+### `resume_task_id` — follow up with a finished subagent
+
+`Agent` accepts `resume_task_id` (a task id or unique prefix). The new
+run **continues that subagent's conversation**: it keeps everything the
+child already read and said, and `prompt` is appended as the follow-up
+message. Use it to send a fix-up ("the FAIL on X is addressed, re-check")
+or a follow-up question without re-briefing a fresh child. A foreground
+result ends with a `[subagent task <id> — pass resume_task_id:"<id>" …]` line so the
+model can learn the id (a background spawn returns it directly); programmatic callers such as
+`/deep-research` get the reply verbatim, without that line.
+
+Rules, each returned to the model as a recoverable error:
+
+- the task must be **finished** (not running) and the same
+  `subagent_type`;
+- dispatch worktree workers cannot be resumed;
+- histories are kept in memory for the **16 most recent** finished
+  subagents this session and ~32 MB combined (oldest evicted first; one conversation larger than that is not kept); canceled runs, evicted runs, and tasks from a
+  previous session have no resumable conversation.
 
 ### `notify_on_done` — async re-entry
 
@@ -572,9 +594,14 @@ resolvable explicit `model:` on an agent definition overrides this; an unknown
 or unconfigured model name falls through to auto routing or parent-model
 inheritance. All routing occurs in an isolated child context and never changes
 the main thread's prompt cache. The
-advisor model is available to implementer-style children through the
+advisor model is available to children through the
 `consult_advisor` tool for bounded design/debugging help; it is not a
-recursive subagent dispatch. The model each subagent ran on shows in the
+recursive subagent dispatch. It follows the agent's `tools:` allowlist like
+every other tool: an agent that doesn't list it (for example the tool-less
+`research-planner`) doesn't get it, and an inherit-all agent does. Foreground
+dispatch workers also receive the stateless `fetch_url`/`web_search` and
+`consult_advisor` tools their definitions list; unattended workers get none of
+them, and each dispatch worker gets its own private `todo_write` plan (the parent's plan is never touched). The model each subagent ran on shows in the
 `/subagents` picker and on its completion card. (Per-subagent token figures are estimates; yottacode does not yet
 aggregate per-model token totals across a session.)
 
@@ -604,17 +631,19 @@ enable it with `--experimental dispatch`.
 Things that are imperfect but not bugs — worth knowing about so the
 behavior doesn't surprise you.
 
-### Concurrent shared-cwd write children have no stale-read guard
+### Concurrent shared-cwd write children: stale-read guard
 
 `dispatch` write subtasks are physically isolated (each in its own git
-worktree), so they cannot clobber each other. But two concurrent
-**standalone `Agent`** write-capable children (spawned in one parallel
-batch) share the parent's working directory, and there is no guard that
-warns when one writes a file another had read. The clean path for parallel
-*writes* is `dispatch` (worktree-isolated); concurrent shared-cwd write
-children are the un-guarded case. A cross-task stale-read warning is
-deferred — doing it correctly needs per-task file-access tracking threaded
-through the fs tools, which is more than a quick advisory check.
+worktree), so they cannot clobber each other. Concurrent **standalone
+`Agent`** write-capable children (spawned in one parallel batch) share the
+parent's working directory, so the session tracks file access: a subagent that
+read a file (`read_file` / `read_many_files`) and then tries to modify it
+**after another agent — a sibling or the parent — changed it** gets a
+recoverable error telling it to re-read first. Re-reading clears the block.
+Limits: only whole-file reads count (a file the child never read is not
+guarded — blind writes and new files are its own call), the parent itself is
+never blocked, and per-path locking still rejects two edits that overlap in
+time. `dispatch` remains the clean path for parallel writes.
 
 ### Multi-line tool cards can interleave with other output
 
@@ -658,17 +687,16 @@ the worker's declared files. See [dispatch.md](dispatch.md).
 
 ### Background subagents don't survive process restart
 
-Tasks live in an in-process registry. Quitting yottacode forgets
-them. Their transcript files on disk persist (you can read them
-manually), but the task list and the `get_subagent_result` tool
-won't surface them in a new session.
+Running tasks can't survive a restart; they are rehydrated as errored
+"orphaned" records. Finished tasks keep their id, result and transcript, but
+their conversation is in memory only, so `resume_task_id` works only within
+the session that ran them.
 
-### Per-config permission narrowing isn't supported yet
+### Per-config permission rules aren't supported
 
-Today subagents inherit the parent's `permissions.json` rules
-unchanged. A future `permissions:` field on the agent definition
-would let a custom agent declare narrower rules ("this agent
-can't touch git"); not yet implemented.
+Subagents inherit the parent's `permissions.json` rules unchanged. An agent can
+narrow its *tool surface* with `tools` / `disallowed_tools`, but it can't carry
+its own allow/deny/ask rules or risk ceiling; that remains unimplemented.
 
 ### Background subagents can't prompt for approval
 

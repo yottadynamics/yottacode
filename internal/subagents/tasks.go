@@ -192,6 +192,80 @@ type Registry struct {
 	mu      syncutil.RWMutex
 	tasks   map[string]*Task
 	waiters map[string][]chan struct{}
+
+	// histories holds the final conversation of finished standalone
+	// subagents so a follow-up can resume them (Agent's resume_task_id).
+	// In-memory only — a rehydrated task is a historical record, not a
+	// resumable run. historyOrder is insertion order, used to evict the
+	// oldest once maxResumableHistories is exceeded.
+	histories    map[string][]adapter.Message
+	historyOrder []string
+	historyBytes int
+}
+
+// maxResumableHistories bounds how many finished subagent conversations are
+// kept in memory for resume. Each is a full child history, so the cap keeps
+// a long session from accumulating them without limit.
+const maxResumableHistories = 16
+
+// maxResumableHistoryBytes bounds the combined size of saved conversations
+// (message text, tool-call args and image payloads). The count cap alone isn't
+// enough: a long research child with large tool outputs can be tens of MB, so
+// the oldest histories are evicted until the total fits, and a single history
+// larger than the whole budget is simply not kept.
+const maxResumableHistoryBytes = 32 << 20
+
+func historyBytes(h []adapter.Message) int {
+	n := 0
+	for _, m := range h {
+		n += len(m.Content)
+		for _, tc := range m.ToolCalls {
+			n += len(tc.ArgsJSON) + len(tc.Name)
+		}
+		for _, img := range m.Images {
+			n += len(img.Data)
+		}
+	}
+	return n
+}
+
+// SaveHistory records a finished subagent's conversation so it can be resumed.
+// The slice is copied; the oldest entry is evicted past maxResumableHistories.
+func (r *Registry) SaveHistory(id string, history []adapter.Message) {
+	size := historyBytes(history)
+	if size > maxResumableHistoryBytes {
+		return // too large to keep; the task simply isn't resumable
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.histories == nil {
+		r.histories = map[string][]adapter.Message{}
+	}
+	if old, ok := r.histories[id]; ok {
+		r.historyBytes -= historyBytes(old)
+	} else {
+		r.historyOrder = append(r.historyOrder, id)
+	}
+	r.histories[id] = append([]adapter.Message(nil), history...)
+	r.historyBytes += size
+	for len(r.historyOrder) > 1 && (len(r.historyOrder) > maxResumableHistories || r.historyBytes > maxResumableHistoryBytes) {
+		oldest := r.historyOrder[0]
+		r.historyBytes -= historyBytes(r.histories[oldest])
+		delete(r.histories, oldest)
+		r.historyOrder = r.historyOrder[1:]
+	}
+}
+
+// History returns a copy of the saved conversation for id, or false when the
+// task has none (never finished, evicted, or rehydrated from a prior session).
+func (r *Registry) History(id string) ([]adapter.Message, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	h, ok := r.histories[id]
+	if !ok {
+		return nil, false
+	}
+	return append([]adapter.Message(nil), h...), true
 }
 
 // NewRegistry returns an empty Registry ready for concurrent use.

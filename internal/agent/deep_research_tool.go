@@ -145,7 +145,7 @@ func (t *DeepResearchTool) runner() researchRunner {
 	}
 	return func(ctx context.Context, agentType, prompt string) (string, error) {
 		args, _ := json.Marshal(map[string]any{"subagent_type": agentType, "prompt": prompt})
-		out, err := t.Agent.Execute(ctx, string(args))
+		out, err := t.Agent.Execute(withPlainAgentResult(ctx), string(args))
 		if err != nil {
 			return "", err
 		}

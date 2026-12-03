@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -226,5 +227,71 @@ func TestExecuteToolCallsParallel_WorktreeSwapExcludesConcurrentMutation(t *test
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("executeToolCallsParallel did not return")
+	}
+}
+
+// countingMutator is a Mutator that touches a fixed path and counts Execute calls.
+type countingMutator struct {
+	name  string
+	paths []string
+	ran   int
+}
+
+func (c *countingMutator) Name() string                         { return c.name }
+func (c *countingMutator) Description() string                  { return "test " + c.name }
+func (c *countingMutator) Schema() map[string]any               { return map[string]any{"type": "object"} }
+func (c *countingMutator) RequiresApproval(string) bool         { return false }
+func (c *countingMutator) ParallelSafe(string) bool             { return true }
+func (c *countingMutator) PreviewCall(string) string            { return c.name + "()" }
+func (c *countingMutator) PathsToSnapshot(_, _ string) []string { return c.paths }
+func (c *countingMutator) Execute(context.Context, string) (string, error) {
+	c.ran++
+	return "ok", nil
+}
+
+// TestLoop_StaleReadGuardBlocksOverwriteUntilReread drives the guard through
+// the real tool-dispatch path: a subagent that read a file must be refused when
+// it tries to mutate it after the parent changed it, and may proceed once it
+// re-reads.
+func TestLoop_StaleReadGuardBlocksOverwriteUntilReread(t *testing.T) {
+	dir := t.TempDir()
+	file := dir + "/shared.go"
+	if err := os.WriteFile(file, []byte("package x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cwd := NewCwdRef(dir)
+	locks := &MutationLockRegistry{}
+	parentWrite := &countingMutator{name: "parent_write", paths: []string{file}}
+	childWrite := &countingMutator{name: "child_write", paths: []string{file}}
+	reg := NewRegistry()
+	reg.Register(&ReadFileTool{Cwd: cwd})
+	reg.Register(parentWrite)
+	reg.Register(childWrite)
+
+	child := LoopConfig{Registry: reg, Cwd: cwd, MutationLocks: locks, AccessOwner: "task-A"}
+	parent := LoopConfig{Registry: reg, Cwd: cwd, MutationLocks: locks}
+	run := func(cfg LoopConfig, name, args string) string {
+		t.Helper()
+		events := make(chan Event, 64)
+		res, err := executeToolCallsParallel(context.Background(), cfg, []adapter.ToolCall{{ID: "1", Name: name, ArgsJSON: args}}, events, make(chan Decision))
+		if err != nil || len(res) != 1 {
+			t.Fatalf("%s: err=%v results=%d", name, err, len(res))
+		}
+		return res[0].content
+	}
+
+	run(child, "read_file", `{"path":"shared.go"}`)
+	run(parent, "parent_write", `{}`)
+	out := run(child, "child_write", `{}`)
+	if !strings.Contains(out, "re-read") || childWrite.ran != 0 {
+		t.Fatalf("stale child write must be refused before Execute; out=%q ran=%d", out, childWrite.ran)
+	}
+	run(child, "read_file", `{"path":"shared.go"}`)
+	if out := run(child, "child_write", `{}`); out != "ok" || childWrite.ran != 1 {
+		t.Fatalf("after re-read the write must proceed; out=%q ran=%d", out, childWrite.ran)
+	}
+	// The parent is never blocked by the guard, even though the child just wrote.
+	if out := run(parent, "parent_write", `{}`); out != "ok" {
+		t.Fatalf("parent write blocked: %q", out)
 	}
 }

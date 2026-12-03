@@ -667,3 +667,57 @@ func TestCancelWaiter(t *testing.T) {
 		t.Error("the un-canceled waiter should have been closed by MarkDone")
 	}
 }
+
+func TestRegistry_HistoryRoundTripAndEviction(t *testing.T) {
+	r := NewRegistry()
+	if _, ok := r.History("nope"); ok {
+		t.Fatal("unknown id must have no history")
+	}
+	msgs := []adapter.Message{{Role: adapter.RoleUser, Content: "hi"}}
+	r.SaveHistory("a", msgs)
+	msgs[0].Content = "mutated"
+	got, ok := r.History("a")
+	if !ok || got[0].Content != "hi" {
+		t.Fatalf("history must be a copy, got %+v ok=%v", got, ok)
+	}
+	for i := 0; i < maxResumableHistories; i++ {
+		r.SaveHistory("id"+string(rune('A'+i)), msgs)
+	}
+	if _, ok := r.History("a"); ok {
+		t.Error("oldest history should be evicted past the cap")
+	}
+	if _, ok := r.History("id" + string(rune('A'+maxResumableHistories-1))); !ok {
+		t.Error("newest history should be retained")
+	}
+}
+
+func TestRegistry_HistoryByteBudget(t *testing.T) {
+	r := NewRegistry()
+	big := func(n int) []adapter.Message {
+		return []adapter.Message{{Role: adapter.RoleUser, Content: strings.Repeat("x", n)}}
+	}
+	// A single history larger than the whole budget is not kept.
+	r.SaveHistory("huge", big(maxResumableHistoryBytes+1))
+	if _, ok := r.History("huge"); ok {
+		t.Fatal("history over the byte budget must not be stored")
+	}
+	// Under the count cap but over the byte budget: oldest evicted first.
+	third := maxResumableHistoryBytes/3 + 1
+	r.SaveHistory("a", big(third))
+	r.SaveHistory("b", big(third))
+	r.SaveHistory("c", big(third))
+	if _, ok := r.History("a"); ok {
+		t.Error("oldest history should be evicted once the byte budget is exceeded")
+	}
+	if _, ok := r.History("c"); !ok {
+		t.Error("newest history must be kept")
+	}
+	// Overwriting an id must not double-count its bytes.
+	r2 := NewRegistry()
+	for i := 0; i < 50; i++ {
+		r2.SaveHistory("same", big(maxResumableHistoryBytes/2))
+	}
+	if _, ok := r2.History("same"); !ok {
+		t.Error("re-saving one id repeatedly must keep it (no phantom byte growth)")
+	}
+}

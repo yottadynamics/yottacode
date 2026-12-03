@@ -140,6 +140,12 @@ type LoopConfig struct {
 	// this exists.
 	MutationLocks *MutationLockRegistry
 
+	// AccessOwner identifies this loop in MutationLocks' stale-read tracking.
+	// A subagent's loop sets its task id; the parent leaves it empty ("main").
+	// Only non-main owners are blocked from overwriting a file another owner
+	// changed after they read it — see MutationLockRegistry.CheckStale.
+	AccessOwner string
+
 	// UserMessages, when non-nil, is checked (non-blocking) after
 	// each tool round completes. If a message is pending, it's
 	// appended to history as a RoleUser message using the original
@@ -1514,6 +1520,18 @@ approved:
 		return msg, nil, false, approvalSource, nil
 	}
 	defer release()
+	// Stale-read guard: a subagent that read a file earlier must not overwrite
+	// it after another agent (a sibling, or the parent) changed it since —
+	// that silently discards the other agent's edit. Re-reading refreshes the
+	// agent's view and clears the block.
+	owner := accessOwnerOf(cfg)
+	if owner != mainAccessOwner {
+		if stalePath, writer, stale := cfg.MutationLocks.CheckStale(owner, mutPaths); stale {
+			msg := fmt.Sprintf("error: %s was changed by %s after you last read it — re-read the file (read_file) to see the current contents, then redo your change against them", stalePath, writer)
+			_ = send(ctx, events, ToolResult{ToolCallID: toolCallID(tc), ToolName: tool.Name(), Output: msg, Errored: true})
+			return msg, nil, false, approvalSource, nil
+		}
+	}
 	// Snapshot pre-images for Mutator tools before they run. Soft-fail:
 	// a snapshot error must not block the user's tool call — surface it
 	// as a scrollback event but let the tool proceed.
@@ -1590,6 +1608,12 @@ approved:
 		}
 		_ = send(ctx, events, ToolResult{ToolCallID: toolCallID(tc), ToolName: tool.Name(), Output: msg, Errored: true, FailureKind: string(kind), Retryable: kind == EditFailureStale || kind == EditFailureTargetNotFound || kind == EditFailureHashMismatch})
 		return msg, nil, false, approvalSource, nil
+	}
+	if cfg.MutationLocks != nil {
+		cfg.MutationLocks.NoteWrite(accessOwnerOf(cfg), mutPaths)
+		if cwd := cfg.Cwd; cwd != nil {
+			cfg.MutationLocks.NoteRead(accessOwnerOf(cfg), readToolPaths(tool.Name(), argsJSON, cwd.Get()))
+		}
 	}
 	resultEvent := ToolResult{ToolCallID: toolCallID(tc), ToolName: tool.Name(), Output: out, Errored: false}
 	if err := send(ctx, events, resultEvent); err != nil {

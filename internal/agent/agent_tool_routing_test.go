@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/yottadynamics/yottacode/internal/adapter"
@@ -263,7 +264,7 @@ func TestAgentTool_SubagentDoneCarriesRoutedModel(t *testing.T) {
 	if doneModel != "smart-1" {
 		t.Errorf("SubagentDone.Model = %q, want smart-1", doneModel)
 	}
-	if out != "smart model handled it" {
+	if !strings.HasPrefix(out, "smart model handled it") {
 		t.Errorf("result = %q, want the smart adapter's reply (proves it actually dispatched there)", out)
 	}
 	tasks := tool.Tasks.List()

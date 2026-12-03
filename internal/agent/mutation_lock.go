@@ -33,6 +33,9 @@ type MutationLockRegistry struct {
 	next uint64
 
 	cwdMu syncutil.PollingRWMutex
+
+	// access is the stale-read bookkeeping (see file_access.go); guarded by mu.
+	access fileAccess
 }
 
 // RLockCwdStability is held by an ordinary mutating tool call for the

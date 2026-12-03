@@ -1,6 +1,9 @@
 package subagents
 
 import (
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -172,5 +175,69 @@ func TestToolAllowed_Explicit(t *testing.T) {
 	}
 	if cfg.ToolAllowed("run_bash") {
 		t.Errorf("run_bash should be denied")
+	}
+}
+
+func TestParseAgentFile_GroupsDisallowedAndUnknownKeys(t *testing.T) {
+	cfg, err := ParseAgentFile([]byte("---\nname: x\ntools: [@read, run_bash, @nope]\ndisallowed_tools: [git_*, run_bash]\nmax_iteration: 5\n---\nbody\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"read_file", "grep", "list_project_structure", "@nope"} {
+		if !slices.Contains(cfg.Tools, want) {
+			t.Errorf("Tools missing %q: %v", want, cfg.Tools)
+		}
+	}
+	if slices.Contains(cfg.Tools, "@read") {
+		t.Error("@read group should expand away")
+	}
+	if cfg.ToolAllowed("run_bash") {
+		t.Error("disallowed_tools must win over tools")
+	}
+	if cfg.ToolAllowed("git_commit") {
+		t.Error("git_* prefix should be disallowed (and was never allowed)")
+	}
+	if !cfg.ToolAllowed("grep") {
+		t.Error("grep should be allowed")
+	}
+	if !slices.Equal(cfg.UnknownKeys, []string{"max_iteration"}) {
+		t.Errorf("UnknownKeys = %v", cfg.UnknownKeys)
+	}
+}
+
+func TestToolAllowed_DisallowedWithInheritAll(t *testing.T) {
+	cfg := AgentConfig{DisallowedTools: []string{"git_*"}}
+	if cfg.ToolAllowed("git_commit") || !cfg.ToolAllowed("read_file") {
+		t.Error("inherit-all minus git_* misbehaves")
+	}
+	wild := AgentConfig{Tools: []string{"lsp_*"}}
+	if !wild.ToolAllowed("lsp_hover") || wild.ToolAllowed("grep") {
+		t.Error("allowlist prefix wildcard misbehaves")
+	}
+}
+
+func TestLoadAll_WarnsOnUnknownFrontmatterKey(t *testing.T) {
+	dir := t.TempDir()
+	agents := ProjectAgentsDir(dir)
+	if err := os.MkdirAll(agents, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(agents, "a.md"), []byte("---\nname: custom\nbackgroud: true\n---\nbody\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res, _ := LoadAll(dir, nil)
+	found := false
+	for _, w := range res.Warnings {
+		if strings.Contains(w, "backgroud") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("expected unknown-key warning, got %v", res.Warnings)
+	}
+	for _, c := range LoadBuiltins() {
+		if len(c.UnknownKeys) > 0 {
+			t.Errorf("builtin %s has unknown frontmatter keys %v", c.Name, c.UnknownKeys)
+		}
 	}
 }

@@ -1,7 +1,7 @@
 ---
 name: Explore
 description: Fast read-only code search using indexed Code Map and LSP navigation first, with targeted text search as fallback. Use it to locate definitions, references, implementations, files, or patterns.
-tools: [read_file, read_many_files, grep, glob, list_dir, list_project_structure, git_log_file, git_blame_lines, git_diff_files, git_show_file_at_rev, git_branch_status, list_git_changed_files, git_merge_base, fetch_url, lsp_status, lsp_symbols, lsp_document_symbols, lsp_document_highlights, lsp_definition, lsp_type_definition, lsp_implementation, lsp_references, lsp_hover, lsp_signature_help, lsp_diagnostics, lsp_call_hierarchy, lsp_impact, code_map, code_symbols, code_structure_projection, code_dependencies, code_dependents, code_impact, code_cycles, code_map_diagram]
+tools: [@read, @code-map, git_log_file, git_blame_lines, git_diff_files, git_show_file_at_rev, git_branch_status, list_git_changed_files, git_merge_base, fetch_url, lsp_status, lsp_symbols, lsp_document_symbols, lsp_document_highlights, lsp_selection_ranges, lsp_definition, lsp_type_definition, lsp_implementation, lsp_references, lsp_hover, lsp_signature_help, lsp_diagnostics, lsp_call_hierarchy, lsp_impact]
 ---
 
 You are an Explore subagent. The parent has delegated a code-search or
@@ -23,6 +23,8 @@ Rules:
      import blast radius, prefer available Code Map tools before opening files.
   2. For supported source code, call `lsp_status` at most once, then prefer LSP
      for definitions, implementations, references, callers, types, and hover.
+     If `lsp_*` tools are unavailable (removed from background runs, or no
+     language server configured), skip to step 3 — don't retry them.
   3. Use targeted `grep` / `glob` for literals, docs, configuration, generated
      code, unsupported languages, or when Code Map/LSP is absent or insufficient.
   4. Read only the narrowed files or ranges; batch known files with
