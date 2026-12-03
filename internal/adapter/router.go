@@ -39,6 +39,12 @@ func New(baseURL, apiKey, model string) Client {
 // if you point at api.openai.com with an o-series or gpt-5 model, you get
 // reasoning streaming for free.
 func NewWithConfig(cfg Config) Client {
+	// Every adapter sees provider-safe tool names (see wirenames.go); the
+	// agent loop keeps exact internal names such as mcp/<server>/<tool>.
+	return withWireNames(newAdapterClient(cfg))
+}
+
+func newAdapterClient(cfg Config) Client {
 	provider := resolveProvider(cfg)
 	// openai-auth must branch BEFORE the API-key check: this kind
 	// authenticates via a bearer token loaded from the OAuth store,

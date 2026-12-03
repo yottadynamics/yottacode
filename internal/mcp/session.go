@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -31,6 +32,42 @@ type sessionOps struct {
 	starting       bool
 	tools          []ToolDescriptor
 	maxResultBytes int
+
+	// hooks are installed by the Manager before Start and never changed
+	// afterwards, so they are read without the lock.
+	hooks sessionHooks
+}
+
+// sessionHooks are optional callbacks a Manager installs to supervise a
+// client: disconnected fires when a started session ends without Stop being
+// called (subprocess death, dropped or expired remote session).
+type sessionHooks struct {
+	disconnected func(err error)
+}
+
+// remoteKeepAlive is the ping interval for http/sse sessions. A dead remote
+// server is otherwise only noticed when the next tool call fails; after
+// remoteKeepAliveFailures consecutive missed pings the SDK closes the session,
+// which fires the disconnected hook. Variables so tests can shorten them.
+var (
+	remoteKeepAlive         = 30 * time.Second
+	remoteKeepAliveFailures = 2
+)
+
+// clientOptions builds the SDK client options for this session. keepAlive is
+// zero for transports that detect death on their own (stdio pipes close).
+func (s *sessionOps) clientOptions(keepAlive time.Duration) *sdk.ClientOptions {
+	// Deliberately no ToolListChangedHandler: setting one makes the SDK open
+	// a subscriptions/listen stream while connecting, and hosted servers
+	// that don't support it (GitHub's) reject that, failing the whole
+	// connection. Catalog changes are found by polling instead — see
+	// Manager.watchTools.
+	opts := &sdk.ClientOptions{}
+	if keepAlive > 0 {
+		opts.KeepAlive = keepAlive
+		opts.KeepAliveFailureThreshold = remoteKeepAliveFailures
+	}
+	return opts
 }
 
 func (s *sessionOps) bind(session *sdk.ClientSession) {
@@ -42,6 +79,22 @@ func (s *sessionOps) bind(session *sdk.ClientSession) {
 		s.maxResultBytes = defaultMaxResultBytes
 	}
 	s.mu.Unlock()
+	if session != nil && s.hooks.disconnected != nil {
+		go s.watch(session)
+	}
+}
+
+// watch reports an unexpected end of session. Stop and a failed Start both
+// clear the bound session before closing it, so a session that is no longer
+// the bound one was closed on purpose and is not reported.
+func (s *sessionOps) watch(session *sdk.ClientSession) {
+	err := session.Wait()
+	s.mu.RLock()
+	current := s.session == session && s.started
+	s.mu.RUnlock()
+	if current {
+		s.hooks.disconnected(err)
+	}
 }
 
 func (s *sessionOps) clear() {
@@ -70,12 +123,13 @@ func (s *sessionOps) fetchTools(ctx context.Context) ([]ToolDescriptor, error) {
 	if !started || session == nil {
 		return nil, ErrNotStarted
 	}
-	res, err := session.ListTools(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]ToolDescriptor, 0, len(res.Tools))
-	for _, t := range res.Tools {
+	// Tools follows nextCursor across pages; a bare ListTools call returns
+	// only the first page and would silently truncate large catalogs.
+	var out []ToolDescriptor
+	for t, err := range session.Tools(ctx, nil) {
+		if err != nil {
+			return nil, err
+		}
 		if t == nil {
 			continue
 		}
@@ -84,6 +138,9 @@ func (s *sessionOps) fetchTools(ctx context.Context) ([]ToolDescriptor, error) {
 			return nil, err
 		}
 		out = append(out, td)
+	}
+	if out == nil {
+		out = []ToolDescriptor{}
 	}
 	s.mu.Lock()
 	if s.session == session && s.started {

@@ -524,7 +524,7 @@ func TestGemini_RoutedByModelPrefix(t *testing.T) {
 	// fronts the Google API" use case the dispatcher comment calls
 	// out. APIKey is set so the empty-key gate doesn't intercept.
 	cfg := Config{Model: "gemini-2.5-flash", BaseURL: "https://corp-proxy.example.com", APIKey: "test"}
-	client := NewWithConfig(cfg)
+	client := newAdapterClient(cfg)
 	if _, ok := client.(*geminiAdapter); !ok {
 		t.Errorf("NewWithConfig returned %T, want *geminiAdapter", client)
 	}
@@ -532,7 +532,7 @@ func TestGemini_RoutedByModelPrefix(t *testing.T) {
 
 func TestGemini_RoutedByBaseURL(t *testing.T) {
 	cfg := Config{Model: "anything", BaseURL: "https://generativelanguage.googleapis.com", APIKey: "test"}
-	client := NewWithConfig(cfg)
+	client := newAdapterClient(cfg)
 	if _, ok := client.(*geminiAdapter); !ok {
 		t.Errorf("NewWithConfig returned %T, want *geminiAdapter", client)
 	}

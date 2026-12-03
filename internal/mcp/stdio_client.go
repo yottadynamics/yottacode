@@ -3,6 +3,7 @@ package mcp
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -188,7 +189,7 @@ func (c *StdioClient) Start(ctx context.Context) error {
 	client := sdk.NewClient(&sdk.Implementation{
 		Name:    clientName,
 		Version: clientVersion(),
-	}, nil)
+	}, c.ops.clientOptions(0))
 
 	transport := &sdk.CommandTransport{
 		Command:           cmd,
@@ -209,9 +210,9 @@ func (c *StdioClient) Start(ctx context.Context) error {
 	// Start surfaces as a startup error (which the manager renders
 	// per-server) rather than at first tool invocation.
 	if _, err := c.ops.fetchTools(initCtx); err != nil {
+		c.ops.clear() // before Close, so the watcher treats it as deliberate
 		_ = session.Close()
 		procCancel()
-		c.ops.clear()
 		c.procCancel = nil
 		return fmt.Errorf("mcp(%s): list tools: %w", c.name, err)
 	}
@@ -257,6 +258,13 @@ func (c *StdioClient) Stop(ctx context.Context) error {
 	var err error
 	if session != nil {
 		err = session.Close()
+		// We asked the process to exit; a non-zero status (servers that
+		// treat a closed stdin or cancelled subscription as an error) is
+		// not a failure to stop it.
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			err = nil
+		}
 	}
 	if procCancel != nil {
 		procCancel()

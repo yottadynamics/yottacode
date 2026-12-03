@@ -3037,6 +3037,9 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case mcpOAuthDoneMsg:
 		return handleMCPOAuthDone(m, msg)
 
+	case mcpEventMsg:
+		return handleMCPEvent(m, msg)
+
 	case mcpServerStartedMsg:
 		// Off-thread /mcp Add finished (see startMCPServerCmd) — tools are
 		// already registered; just render the result lines.

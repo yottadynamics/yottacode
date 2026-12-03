@@ -304,6 +304,15 @@ func buildStyles(p themes.Palette) {
 	// share the Dim foreground; the split is by intent so each can be
 	// tuned independently later (e.g. brightening hints toward Content).
 	styleEmpty = lipgloss.NewStyle().Foreground(colorDim).Italic(true)
+
+	// /mcp status styles reuse existing color tokens so /mcp matches the
+	// visual vocabulary of /subagents and /provider.
+	styleMCPHeader = lipgloss.NewStyle().Foreground(colorAccent).Bold(true)
+	styleMCPName = lipgloss.NewStyle().Foreground(colorContent).Bold(true)
+	styleMCPOK = lipgloss.NewStyle().Foreground(colorSuccess)
+	styleMCPFail = lipgloss.NewStyle().Foreground(colorError)
+	styleMCPMeta = lipgloss.NewStyle().Foreground(colorMuted)
+
 	styleHint = lipgloss.NewStyle().Foreground(colorDim)
 	styleMeta = lipgloss.NewStyle().Foreground(colorDim)
 

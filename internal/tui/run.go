@@ -459,6 +459,13 @@ func Run(ctx context.Context, opts cli.ChatOptions, updateCheck ...<-chan update
 		restoreTerminalBackground(capturedTerminalBackground)
 	}()
 	prog := tea.NewProgram(model)
+	if mcpManager != nil {
+		// Supervision events (tool-list changes, disconnect/reconnect) reach
+		// the Update loop as mcpEventMsg; see mcp_events.go.
+		startMCPEvents, stopMCPEvents := forwardMCPEvents(mcpManager)
+		startMCPEvents(prog.Send)
+		defer stopMCPEvents()
+	}
 	finalModel, runErr := prog.Run()
 	if fm, ok := finalModel.(Model); ok {
 		model = fm
