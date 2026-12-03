@@ -16,7 +16,7 @@ worktree-dispatcher-ga
 
 ### Changed
 
-- Redesigned tool approvals with a risk-colored border, commands shown in shell order, grouped sensitive-path warnings that retain every store name, and scroll position in the bottom border. Ordinary shell approvals show the command first, then a Rules block mapping session/project allow and project deny to their actual patterns, followed by stacked actions. Arrow keys highlight visible choices, and Enter confirms only when there is no draft; otherwise it queues the draft and clears the selection. Compact prompts disable hidden choices and clear any selection that no longer fits.
+- Ordinary tool approvals share a theme-branded frame, a scrollable operation preview, and stacked actions. The preview keeps explicit shell-risk and sensitive-path warnings and shows the full `git_commit_apply` message, including any configured trailer. The Project rule block maps session/project allow and project deny to their actual patterns. Arrow keys highlight visible choices, and Enter confirms only when there is no draft; otherwise it queues the draft and clears the selection. Compact prompts disable hidden choices and clear any selection that no longer fits.
 - `/model` keeps its popup size when switching providers. When provider tabs overflow, it shows the selected provider, its position, and the next provider if space permits. LSP sync notes in tool cards keep their text without the leading circle; completion checkmarks are unchanged.
 
 - TUI mouse input is now wheel-only: transcript, memory browse, and long ordinary approval previews remain scrollable while all controls stay keyboard-driven.

@@ -67,7 +67,7 @@ func TestRenderApprovalModal_DoesNotDuplicateTitleInBody(t *testing.T) {
 	}
 	lines := strings.Split(got, "\n")
 	for _, line := range lines[1:] {
-		if strings.TrimSpace(line) == "" || strings.Contains(line, "┌") || strings.Contains(line, "└") {
+		if strings.TrimSpace(line) == "" || strings.Contains(line, "┌") || strings.Contains(line, "└") || strings.HasPrefix(line, "│ ─") {
 			continue
 		}
 		if !strings.HasPrefix(line, "│  ") {
@@ -481,7 +481,7 @@ func TestApprovalChoices_PersistentOnlyWhenAvailable(t *testing.T) {
 	if keys != "ynsad" {
 		t.Fatalf("all choices = %q, want ynsad", keys)
 	}
-	if got[1].persists || !got[2].persists {
-		t.Errorf("only [S]/[A]/[D] persist: %+v", got)
+	if got[0].onDisk || got[1].onDisk || got[2].onDisk || !got[3].onDisk || !got[4].onDisk {
+		t.Errorf("only [A]/[D] persist to disk: %+v", got)
 	}
 }

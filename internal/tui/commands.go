@@ -125,7 +125,7 @@ func init() {
 		{Name: "doctor", Help: "probe provider, GitHub, LSP, and media readiness (sandbox checks are skipped)", Run: cmdDoctor, PreservesTurn: true},
 		{Name: "redo", Help: "edit and re-run the most recent message", Run: cmdRedo},
 		{Name: "recall", Args: "<query>", Help: "full-text search across every saved session", Run: cmdRecall, PreservesTurn: true},
-		{Name: "browser", Args: "[clear]", Help: "browser profile: show the persistent profile, or `clear` it (cookies, logins) — needs [browser] persistent_profile", Run: cmdBrowser},
+		{Name: "browser", Args: "[clear]", Help: "show or clear the saved browser profile", Run: cmdBrowser},
 		{Name: "checkpoints", Help: "open the checkpoints picker — also Esc Esc", Run: cmdCheckpoints},
 		{Name: "max-iterations", Args: "<N>", Help: "cap tool-call iterations per turn (default: 128; auto mode 4×)", Run: cmdMaxIterations},
 		{Name: "setup", Help: "re-run the setup wizard (reloads config on return)", Run: cmdSetup},
@@ -133,7 +133,7 @@ func init() {
 		// /yolo slash command is the mid-session escape hatch that
 		// toggles the overlay off again, so keep it near the end but
 		// still above meta-only commands.
-		{Name: "yolo", Help: "toggle yolo mode — also --yolo at startup. Auto-runs every tool (NO safety floor); deny rules still win.", Run: cmdYolo},
+		{Name: "yolo", Help: "toggle prompt bypass (NO safety floor); deny rules still win", Run: cmdYolo},
 		{Name: "help", Help: "show this list", Run: cmdHelp, PreservesTurn: true},
 
 		// Meta — always last.

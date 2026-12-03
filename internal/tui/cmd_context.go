@@ -10,6 +10,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"charm.land/lipgloss/v2/compat"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/yottadynamics/yottacode/internal/adapter"
 	"github.com/yottadynamics/yottacode/internal/agent"
@@ -109,8 +110,13 @@ func (m Model) contextReportFullFitLines() int {
 	return n
 }
 
+// Wrap before paging: long memory paths can occupy several terminal rows.
+func (m Model) contextReportRows() []string {
+	return strings.Split(ansi.Wrap(m.contextReportBody, max(m.popupWidth()-4, 1), ""), "\n")
+}
+
 func (m Model) contextReportMaxScrollOffset() int {
-	lines := strings.Count(m.contextReportBody, "\n") + 1
+	lines := len(m.contextReportRows())
 	if lines <= m.contextReportFullFitLines() {
 		return 0
 	}
@@ -124,7 +130,7 @@ func (m Model) windowedContextReportBody() string {
 	if m.contextReportBody == "" {
 		return m.contextReportBody
 	}
-	allLines := strings.Split(m.contextReportBody, "\n")
+	allLines := m.contextReportRows()
 	total := len(allLines)
 	if total <= m.contextReportFullFitLines() {
 		return m.contextReportBody
@@ -134,7 +140,7 @@ func (m Model) windowedContextReportBody() string {
 	end := min(total, offset+visible)
 	shown := strings.Join(allLines[offset:end], "\n")
 	hint := fmt.Sprintf("── %d-%d of %d lines · ↑↓ · PgUp/PgDn ──", offset+1, end, total)
-	return shown + "\n" + styleHint.Render(hint)
+	return shown + "\n" + styleHint.Render(ansi.Truncate(hint, max(m.popupWidth()-4, 1), ""))
 }
 
 // renderContextReport assembles the full /context view: header,

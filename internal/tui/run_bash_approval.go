@@ -78,7 +78,7 @@ func renderRunBashApprovalWidth(argsJSON, cwd string, width int) (body string, s
 		b.WriteString(hangWrap(prefix, text, width))
 		if s.Reason != "" && s.Risk != agent.RiskNone {
 			pad := strings.Repeat(" ", min(ansi.StringWidth(prefix), max(width-1, 0)))
-			reason := "⚠ " + s.Reason
+			reason := approvalRiskWarning(s.Risk, s.Reason)
 			for _, line := range strings.Split(wrapApprovalWarning(reason, max(width-ansi.StringWidth(pad), 1)), "\n") {
 				b.WriteString("\n" + pad + styleApprovalReason(s.Risk).Render(line))
 			}
@@ -187,6 +187,13 @@ func groupedSensitiveWarnings(hits []string) []string {
 	return append(out, other...)
 }
 
+func approvalRiskWarning(risk agent.Risk, reason string) string {
+	if risk == agent.RiskDestructive {
+		return "⚠ DESTRUCTIVE: " + reason
+	}
+	return "⚠ " + reason
+}
+
 func styleApprovalReason(risk agent.Risk) lipgloss.Style {
 	switch risk {
 	case agent.RiskDestructive:
@@ -212,7 +219,7 @@ func renderRunBashScript(command string, segs []agent.CommandSegment, cwd string
 	const leadW = 2
 	codeIndent := leadW + gutterW + 3
 	scriptWrapWidth := max(width-(gutterW+3), 1)
-	flagged := scriptLineFlags(command, lines, segs)
+	flagged := scriptLineFlags(command, segs)
 
 	var b strings.Builder
 	for i, line := range lines {
@@ -221,11 +228,14 @@ func renderRunBashScript(command string, segs []agent.CommandSegment, cwd string
 		}
 		line = shortenCwdInText(strings.ReplaceAll(line, "\t", "    "), cwd)
 		marker := styleApprovalChoiceDim.Render("  ")
-		if f, ok := flagged[i]; ok {
-			marker = styleApprovalReason(f.Risk).Render("! ")
-			if f.Risk == agent.RiskDestructive {
-				marker = styleApprovalReason(f.Risk).Render("!!")
-			}
+		var risk agent.Risk
+		for _, flag := range flagged[i] {
+			risk = max(risk, flag.Risk)
+		}
+		if risk == agent.RiskDestructive {
+			marker = styleApprovalReason(risk).Render("!!")
+		} else if risk == agent.RiskCaution {
+			marker = styleApprovalReason(risk).Render("! ")
 		}
 		lead := "  "
 		if i == 0 {
@@ -260,17 +270,20 @@ func renderRunBashScript(command string, segs []agent.CommandSegment, cwd string
 	var order []string
 	groups := map[string]*group{}
 	for i := range lines {
-		f, ok := flagged[i]
-		if !ok || f.Reason == "" {
-			continue
+		for _, f := range flagged[i] {
+			if f.Reason == "" {
+				continue
+			}
+			g := groups[f.Reason]
+			if g == nil {
+				g = &group{risk: f.Risk}
+				groups[f.Reason] = g
+				order = append(order, f.Reason)
+			}
+			if len(g.lines) == 0 || g.lines[len(g.lines)-1] != i+1 {
+				g.lines = append(g.lines, i+1)
+			}
 		}
-		g := groups[f.Reason]
-		if g == nil {
-			g = &group{risk: f.Risk}
-			groups[f.Reason] = g
-			order = append(order, f.Reason)
-		}
-		g.lines = append(g.lines, i+1)
 	}
 	if len(order) > 0 {
 		b.WriteString("\n")
@@ -285,7 +298,7 @@ func renderRunBashScript(command string, segs []agent.CommandSegment, cwd string
 		if len(nums) > 1 {
 			label = "lines "
 		}
-		text := "⚠ " + reason + " (" + label + strings.Join(nums, ", ") + ")"
+		text := approvalRiskWarning(g.risk, reason) + " (" + label + strings.Join(nums, ", ") + ")"
 		for _, l := range strings.Split(wrapApprovalWarning(text, scriptWrapWidth), "\n") {
 			b.WriteString("\n" + styleApprovalReason(g.risk).Render(l))
 		}
@@ -298,19 +311,11 @@ func renderRunBashScript(command string, segs []agent.CommandSegment, cwd string
 	return b.String()
 }
 
-// scriptLineFlags maps each flagged segment back to the script line it starts
-// on by scanning forward through the original command. Segments whose first
-// line can't be located are skipped; the highest risk wins when several
-// segments start on one line.
-func scriptLineFlags(command string, lines []string, segs []agent.CommandSegment) map[int]agent.CommandSegment {
-	flags := map[int]agent.CommandSegment{}
-	lineStart := make([]int, len(lines))
-	off := 0
-	for i, l := range lines {
-		lineStart[i] = off
-		off += len(l) + 1
-	}
-	pos := 0
+// scriptLineFlags collects every warning at its segment's starting line.
+// The gutter shows the highest risk on that line; the footer keeps every reason.
+func scriptLineFlags(command string, segs []agent.CommandSegment) map[int][]agent.CommandSegment {
+	flags := map[int][]agent.CommandSegment{}
+	pos, line := 0, 0
 	for _, s := range segs {
 		first, _, _ := strings.Cut(s.Text, "\n")
 		if first == "" {
@@ -326,19 +331,12 @@ func scriptLineFlags(command string, lines []string, segs []agent.CommandSegment
 			continue
 		}
 		at := pos + idx
+		line += strings.Count(command[pos:at], "\n")
+		if s.Risk != agent.RiskNone {
+			flags[line] = append(flags[line], s)
+		}
 		pos = at + matchLen
-		if s.Risk == agent.RiskNone {
-			continue
-		}
-		line := 0
-		for i := range lineStart {
-			if lineStart[i] <= at {
-				line = i
-			}
-		}
-		if prev, ok := flags[line]; !ok || s.Risk > prev.Risk {
-			flags[line] = s
-		}
+		line += strings.Count(command[at:pos], "\n")
 	}
 	return flags
 }
