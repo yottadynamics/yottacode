@@ -16,6 +16,7 @@ import (
 	"github.com/yottadynamics/yottacode/internal/config"
 	"github.com/yottadynamics/yottacode/internal/experimental"
 	"github.com/yottadynamics/yottacode/internal/memory"
+	"github.com/yottadynamics/yottacode/internal/skills"
 	"github.com/yottadynamics/yottacode/internal/subagents"
 )
 
@@ -503,7 +504,7 @@ func TestBuild_RawSystemPromptIsPreComposition(t *testing.T) {
 		// text — true for the default profile/skills used here.
 		t.Fatal("RawSystemPrompt equals BaseSystemPrompt — composition never ran, or the fields alias each other")
 	}
-	recomposed := appendSkillsSection(composeSystemPrompt(rt.RawSystemPrompt, rt.Adapter.Profile()), rt.Skills)
+	recomposed := appendSkillsSection(composeSystemPrompt(rt.RawSystemPrompt, rt.Adapter.Profile()), rt.SkillTool.Active())
 	if recomposed != rt.BaseSystemPrompt {
 		t.Fatalf("appendSkillsSection(composeSystemPrompt(RawSystemPrompt, ...), ...) != BaseSystemPrompt\ngot:  %q\nwant: %q", recomposed, rt.BaseSystemPrompt)
 	}
@@ -638,5 +639,39 @@ func TestRouterModelResolver_GatedOnMode(t *testing.T) {
 	}
 	if got := routerModelResolver(nil, true); got != nil {
 		t.Error("nil adapters must yield a nil resolver")
+	}
+}
+
+func TestRuntimeProjectSkillActivation(t *testing.T) {
+	spec := newTestSpec(t)
+	t.Setenv("YOTTACODE_HOME", t.TempDir())
+	const name = "brainstorming"
+	path := filepath.Join(skills.ProjectSkillsDir(spec.Cwd), name, "SKILL.md")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	body := []byte("---\nname: brainstorming\ndescription: unique-project-description\n---\nProject-only body.\n")
+	if err := os.WriteFile(path, body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := skills.EnableDefaultOn(name); err != nil {
+		t.Fatal(err)
+	}
+	rt := mustBuild(t, spec)
+	defer rt.Close(context.Background())
+	if rt.SkillTool.IsEnabled(name) || strings.Contains(rt.SkillTool.Description(), "unique-project-description") {
+		t.Fatal("project override exposed through legacy name")
+	}
+	if err := skills.SetActivation(spec.Cwd, []skills.ActivationChange{{Skill: skills.Find(rt.Skills, name), On: true}}); err != nil {
+		t.Fatal(err)
+	}
+	approved := mustBuild(t, spec)
+	defer approved.Close(context.Background())
+	if !approved.SkillTool.IsEnabled(name) || !strings.Contains(approved.SkillTool.Description(), "unique-project-description") {
+		t.Fatal("persisted definition approval did not reach the runtime")
+	}
+	approved.CwdRef.Set(t.TempDir())
+	if approved.SkillTool.IsEnabled(name) {
+		t.Fatal("previous checkout still exposed immediately after cwd moved")
 	}
 }

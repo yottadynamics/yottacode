@@ -561,16 +561,14 @@ func TestSkillsMenu_ExternalInstallStaysDisabled(t *testing.T) {
 func TestCatalogPicker_EscCommits(t *testing.T) {
 	withOfficialCatalogStub(t, nil)
 	m := newTestModel(t)
-	m.skillTool = &agent.SkillTool{All: []skills.Skill{
-		{Name: "alpha", Description: "a", Source: skills.ScopeBuiltin},
-	}}
+	m.skillTool = &agent.SkillTool{All: skills.LoadBuiltins()}
 	m.skillTool.SetEnabled(map[string]bool{})
 	m, _ = m.runSlash("/skills")
 	m, _ = applyMsg(m, tea.KeyPressMsg{Code: tea.KeyEnter}) // Catalog
 	m, _ = applyMsg(m, tea.KeyPressMsg{Code: tea.KeyRight}) // Official → Bundled
 	m, _ = applyMsg(m, tea.KeyPressMsg{Code: tea.KeySpace}) // toggle alpha on
 	m, _ = applyMsg(m, tea.KeyPressMsg{Code: tea.KeyEsc})   // expect: commits + returns to menu
-	if !m.skillTool.IsEnabled("alpha") {
+	if !m.skillTool.IsEnabled(m.skillTool.All[0].Name) {
 		t.Error("Esc should commit the toggle to SkillTool.enabled")
 	}
 	if m.skillsPickerOpen {
@@ -659,8 +657,7 @@ func TestRenderSkillForTranscript_AuthorAndSource(t *testing.T) {
 
 // TestCatalogPicker_EscPersistsToConfig is the regression test for
 // the auto-save behavior. Toggling a skill and pressing Esc must
-// write the current enabled set to ~/.yottacode/config.toml's
-// [skills] default_on so the next session restores it without the
+// write the approval to ~/.yottacode/config.toml so the next session restores it without the
 // user editing TOML manually. Matches Claude Code's auto-persisting
 // /skills menu and Hermes Agent's saved enablement.
 func TestCatalogPicker_EscPersistsToConfig(t *testing.T) {
@@ -691,7 +688,7 @@ func TestCatalogPicker_EscPersistsToConfig(t *testing.T) {
 		t.Fatalf("config file not written: %v", err)
 	}
 	if !strings.Contains(string(body), `"alpha"`) {
-		t.Errorf("config should carry default_on entry for alpha; body:\n%s", body)
+		t.Errorf("config should carry approval for alpha; body:\n%s", body)
 	}
 	if strings.Contains(string(body), `"beta"`) {
 		t.Errorf("config should NOT carry beta (unselected); body:\n%s", body)

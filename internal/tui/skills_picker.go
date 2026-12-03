@@ -56,11 +56,11 @@ type skillsPickerState struct {
 	// installable, not toggleable, until installed locally.
 	officialRows []skills.Skill
 
-	// enabled is the working copy of which skills are turned on. Keys
-	// are skill names; missing == disabled. Initialized from
-	// SkillTool.IsEnabled at open. The Tool's own enablement map is
-	// only updated on commit, so Esc-cancel restores cleanly.
+	// enabled is the pending checkbox state, seeded from the live tool.
 	enabled map[string]bool
+	// identities bind pending choices to the definitions shown by this scan.
+	identities map[string]config.SkillApproval
+	live       map[string]bool
 
 	// tab selects which subset of rows is currently visible.
 	tab skillsCatalogTab
@@ -136,7 +136,7 @@ func (p *skillsPickerState) visibleRows() []skills.Skill {
 				out = append(out, sk)
 			}
 		case catalogTabCustom:
-			if sk.Source != skills.ScopeBuiltin && !p.isOfficialCatalogName(sk.Name) && matches(sk) {
+			if sk.Source != skills.ScopeBuiltin && (sk.Source == skills.ScopeProject || !p.isOfficialCatalogName(sk.Name)) && matches(sk) {
 				out = append(out, sk)
 			}
 		case catalogTabBundled:
@@ -162,7 +162,7 @@ func (p *skillsPickerState) isOfficialCatalogName(name string) bool {
 
 func (p *skillsPickerState) installedSkill(name string) (skills.Skill, bool) {
 	for _, sk := range p.rows {
-		if sk.Name == name && sk.Source != skills.ScopeBuiltin && sk.Source != skills.ScopeOfficial {
+		if sk.Name == name && sk.Source == skills.ScopeUser {
 			return sk, true
 		}
 	}
@@ -178,23 +178,16 @@ func (m *Model) openSkillsPicker() {
 		m.appendLine(styleError.Render("skills are not wired in this session (Skill tool unavailable)"))
 		return
 	}
-	all := append([]skills.Skill(nil), m.skillTool.All...)
-	sort.Slice(all, func(i, j int) bool { return all[i].Name < all[j].Name })
-	enabled := make(map[string]bool, len(all))
-	for _, sk := range all {
-		enabled[sk.Name] = m.skillTool.IsEnabled(sk.Name)
-	}
 	officialRows, err := loadOfficialSkillsCatalog()
 	status := ""
 	if err != nil {
 		status = "official catalog unavailable: " + err.Error()
 	}
 	m.skillsPicker = &skillsPickerState{
-		rows:         all,
 		officialRows: officialRows,
-		enabled:      enabled,
 		status:       status,
 	}
+	m.skillsPicker.syncRows(*m)
 	m.skillsPickerOpen = true
 }
 
@@ -204,7 +197,7 @@ func (m *Model) openSkillsPicker() {
 // in the current tab; `n` disables all in the current tab. Enter
 // opens the body in $PAGER. `u` uninstalls the cursor row on the Official
 // or Custom tab (built-ins can't be uninstalled — they're embedded).
-// `c` commits the enablement toggles and closes; Esc cancels.
+// `c` or Esc commits the enablement toggles and closes.
 func (m Model) updateSkillsPicker(msg tea.KeyPressMsg) (Model, tea.Cmd) {
 	if m.skillsPicker == nil {
 		m.skillsPickerOpen = false
@@ -446,32 +439,51 @@ func refreshOfficialCatalogFromPicker(m Model, p *skillsPickerState) (Model, tea
 // tab's "installed" status for a same-session official CLI install — the
 // user just needs to hit `r` once on Bundled or Custom first.
 //
-// Existing toggles survive by name; only newly-discovered names get an
-// entry, seeded from SkillTool.IsEnabled's default for that name.
+// Pending toggles survive only for the same definition, never just the name.
 func rescanLocalSkillsFromPicker(m Model, p *skillsPickerState) (Model, tea.Cmd) {
+	oldRows := p.rows
 	m = reloadSkillsRegistry(m)
-	if m.skillTool == nil {
-		return m, nil
-	}
-	rows := append([]skills.Skill(nil), m.skillTool.All...)
-	sort.Slice(rows, func(i, j int) bool { return rows[i].Name < rows[j].Name })
-	p.rows = rows
+	p.syncRows(m)
 	added := 0
-	for _, sk := range rows {
-		if _, ok := p.enabled[sk.Name]; !ok {
-			p.enabled[sk.Name] = m.skillTool.IsEnabled(sk.Name)
+	for _, sk := range p.rows {
+		if skills.Find(oldRows, sk.Name) == nil {
 			added++
 		}
 	}
-	if visible := p.visibleRows(); p.cursor >= len(visible) {
+	if p.cursor >= len(p.visibleRows()) {
 		p.cursor = 0
 	}
-	if added > 0 {
-		p.status = fmt.Sprintf("rescanned disk — %d new skill(s) found", added)
-	} else {
-		p.status = "rescanned disk — no new skills found"
-	}
+	p.status = fmt.Sprintf("rescanned disk — %d new skill(s) found", added)
 	return m, nil
+}
+
+func (p *skillsPickerState) syncRows(m Model) {
+	if m.skillTool == nil {
+		return
+	}
+	oldIDs, oldEnabled := p.identities, p.enabled
+	p.rows = append([]skills.Skill(nil), m.skillTool.All...)
+	sort.Slice(p.rows, func(i, j int) bool { return p.rows[i].Name < p.rows[j].Name })
+	p.identities = make(map[string]config.SkillApproval, len(p.rows))
+	p.enabled = make(map[string]bool, len(p.rows))
+	for _, sk := range p.rows {
+		on := m.skillTool.IsEnabled(sk.Name)
+		if id, err := skills.ActivationIdentity(m.cwd, sk); err == nil {
+			p.identities[sk.Name] = id
+			if oldID, ok := oldIDs[sk.Name]; ok && oldID == id {
+				// Keep only a pending change, not a stale copy of a live value.
+				if oldEnabled[sk.Name] != p.live[sk.Name] {
+					p.enabled[sk.Name] = oldEnabled[sk.Name]
+					continue
+				}
+			}
+		}
+		p.enabled[sk.Name] = on
+	}
+	p.live = make(map[string]bool, len(p.rows))
+	for _, sk := range p.rows {
+		p.live[sk.Name] = m.skillTool.IsEnabled(sk.Name)
+	}
 }
 
 func handleSkillsCatalogRefreshDone(m Model, msg skillsCatalogRefreshDoneMsg) (Model, tea.Cmd) {
@@ -526,40 +538,17 @@ func handleSkillsOfficialInstallDone(m Model, msg skillsOfficialInstallDoneMsg) 
 		p.status = "install failed: " + err.Error()
 		return m, nil
 	}
-	label := "official"
-	autoEnable := true
-	return finishOfficialInstallFromPicker(m, p, res, label, autoEnable)
-}
-
-func finishOfficialInstallFromPicker(m Model, p *skillsPickerState, res skills.InstallResult, label string, autoEnable bool) (Model, tea.Cmd) {
-	m.appendLine(styleAuto.Render(fmt.Sprintf("[skills] installed %s %s at %s", label, res.Skill.Name, res.Dir)))
-	if !autoEnable {
-		m.appendLine(styleMeta.Render("[skills] external skill installed disabled; press Space in Catalog to enable after review"))
-	}
+	m.appendLine(styleAuto.Render(fmt.Sprintf("[skills] installed official %s at %s", res.Skill.Name, res.Dir)))
 	for _, w := range res.Warnings {
 		m.appendLine(styleError.Render("[skills] warning: " + w))
 	}
-	if autoEnable && m.skillTool != nil {
-		m.skillTool.Enable(res.Skill.Name)
-		m, _ = recomposeSystemPromptWithSkills(m, m.skillTool.Active())
+	if note := scriptsNotice(res); note != "" {
+		m.appendLine(styleMeta.Render(note))
 	}
-	m = reloadSkillsRegistry(m)
-	if m.skillTool != nil {
-		p.rows = append([]skills.Skill(nil), m.skillTool.All...)
-		if autoEnable {
-			p.enabled[res.Skill.Name] = true
-			m.skillTool.Enable(res.Skill.Name)
-		} else {
-			p.enabled[res.Skill.Name] = false
-		}
-	}
+	m = finishSkillsInstall(m, res)
+	p.syncRows(m)
 	p.cursor = 0
 	p.status = "installed " + res.Skill.Name
-	if !autoEnable {
-		p.status = "installed " + res.Skill.Name + " (disabled until enabled)"
-	}
-	m.skillsPicker = p
-	m.skillsPickerOpen = true
 	return m, nil
 }
 
@@ -577,11 +566,7 @@ func installedUserSkillDir(name string) (string, bool) {
 
 func switchPickerToInstalledSkill(m Model, p *skillsPickerState, name string) Model {
 	m = reloadSkillsRegistry(m)
-	if m.skillTool != nil {
-		p.rows = append([]skills.Skill(nil), m.skillTool.All...)
-		p.enabled[name] = true
-		m.skillTool.Enable(name)
-	}
+	p.syncRows(m)
 	p.tab = catalogTabOfficial
 	p.cursor = 0
 	for i, row := range p.visibleRows() {
@@ -610,145 +595,65 @@ func uninstallFromSkillsPicker(m Model, p *skillsPickerState, visible []skills.S
 		return m, nil
 	}
 	sk := visible[p.cursor]
+	if sk.Source == skills.ScopeProject {
+		p.status = "use /skills uninstall --project " + sk.Name + " to remove this definition"
+		return m, nil
+	}
 	installed, ok := p.installedSkill(sk.Name)
 	if !ok {
-		p.status = "only installed rows can be uninstalled here"
+		p.status = "only installed user skills can be uninstalled here"
 		return m, nil
 	}
 	sk = installed
-	if sk.Source == skills.ScopeProject {
-		// Project skills are committed source in <cwd>/.yottacode/skills/
-		// — yottacode doesn't own that file; remove via git/rm.
-		p.status = "project-scope skills must be removed via git/rm (committed source)"
-		return m, nil
-	}
-	if _, err := skills.Uninstall(sk.Name); err != nil {
+	path, err := skills.Uninstall(sk.Name)
+	if err != nil {
 		p.status = "uninstall failed: " + err.Error()
 		return m, nil
 	}
-	m.appendLine(styleAuto.Render("[skills] removed " + sk.Name))
-	m = reloadSkillsRegistry(m)
-	// Rebuild the picker's rows + cursor against the refreshed
-	// universe so the just-removed skill drops out of view.
-	if m.skillTool != nil {
-		newRows := append([]skills.Skill(nil), m.skillTool.All...)
-		p.rows = newRows
-		visible = p.visibleRows()
-		if p.cursor >= len(visible) && len(visible) > 0 {
-			p.cursor = len(visible) - 1
-		} else if len(visible) == 0 {
-			p.cursor = 0
-		}
-		delete(p.enabled, sk.Name)
-	}
-	// Scrub the just-uninstalled name from persisted default_on if it
-	// was there — otherwise next startup emits a "default_on
-	// references unknown skill" warning for an entry the TUI just
-	// removed. Best-effort: failure to save is non-fatal (uninstall
-	// already succeeded on disk).
-	if err := removeFromDefaultOn(sk.Name); err != nil {
-		m.appendLine(styleError.Render("[skills] persistence scrub failed: " + err.Error()))
-	}
+	m = finishSkillsUninstall(m, sk.Name, sk.Source, path)
+	p.syncRows(m)
+	p.cursor = min(p.cursor, max(0, len(p.visibleRows())-1))
 	return m, nil
 }
 
-// removeFromDefaultOn drops name from the persisted default_on list
-// if present, and rewrites the config file. No-op when the name
-// isn't there or the config doesn't exist — both leave the saved
-// state correct.
-func removeFromDefaultOn(name string) error {
-	cfg, err := config.LoadDefault()
-	if err != nil {
-		return err
-	}
-	if len(cfg.Skills.DefaultOn) == 0 {
-		return nil
-	}
-	kept := make([]string, 0, len(cfg.Skills.DefaultOn))
-	changed := false
-	for _, n := range cfg.Skills.DefaultOn {
-		if n == name {
-			changed = true
-			continue
-		}
-		kept = append(kept, n)
-	}
-	if !changed {
-		return nil
-	}
-	cfg.Skills.DefaultOn = kept
-	return config.Save(cfg, "")
-}
-
-// commitSkillsPicker pushes the working enablement set into the live
-// SkillTool, recomposes the system prompt so the next turn reflects
-// the new "Available skills" section, persists the enabled set as
-// `[skills] default_on` in config.toml so the next session restores
-// it automatically, closes the picker, and reopens the parent
-// /skills menu so navigation matches the sessions picker's "Esc
-// returns to the parent menu" pattern.
-//
-// Persistence is best-effort: a save failure surfaces a warning in
-// the transcript but does NOT roll back the in-memory enablement —
-// the user's toggles take effect for the current session regardless,
-// they just won't survive restart. Matches Claude Code's
-// auto-persisting `/skills` and Hermes Agent's saved enablement
-// model so explicit user choices don't evaporate on session boundary.
+// Commit only changed rows; hidden scopes and other projects are untouched.
 func commitSkillsPicker(m Model, p *skillsPickerState) (Model, tea.Cmd) {
-	if m.skillTool == nil {
-		m.skillsPickerOpen = false
-		m.skillsPicker = nil
-		m.openSkillsMenu()
-		return m, nil
-	}
-	// Build the SetEnabled map: include only entries that are on so
-	// SkillTool.Active() filters cleanly. Passing the raw map (which
-	// includes false entries) would also work — SetEnabled drops
-	// falses — but the explicit on-only set is easier to reason about
-	// when debugging.
-	on := make(map[string]bool, len(p.enabled))
-	enabledCount := 0
-	for name, isOn := range p.enabled {
-		if isOn {
-			on[name] = true
-			enabledCount++
+	if m.skillTool != nil {
+		var changes []skills.ActivationChange
+		for i := range p.rows {
+			sk := &p.rows[i]
+			on := p.enabled[sk.Name]
+			wasOn, known := p.live[sk.Name]
+			if !known {
+				wasOn = m.skillTool.IsEnabled(sk.Name)
+			}
+			if on == wasOn {
+				continue
+			}
+			change := skills.ActivationChange{Skill: sk, On: on}
+			if on && p.identities != nil {
+				id, ok := p.identities[sk.Name]
+				if !ok {
+					p.status = "cannot verify " + sk.Name + "; rescan and review before enabling"
+					m.appendLine(styleError.Render("[skills] " + p.status))
+					return m, nil
+				}
+				change.Expected = &id
+			}
+			changes = append(changes, change)
 		}
+		if err := skills.SetActivation(m.cwd, changes); err != nil {
+			p.status = "could not save activation: " + err.Error()
+			m.appendLine(styleError.Render("[skills] " + p.status))
+			return reloadSkillsRegistry(m), nil
+		}
+		m = reloadSkillsRegistry(m)
+		m.appendLine(styleAuto.Render(fmt.Sprintf("[skills] %d of %d enabled (next turn will see the updated set)", len(m.skillTool.Active()), len(m.skills))))
 	}
-	m.skillTool.SetEnabled(on)
-	// Recompose the session's system prompt so the next turn sees the
-	// updated "Available skills" section without reloading memory.
-	m, _ = recomposeSystemPromptWithSkills(m, m.skillTool.Active())
 	m.skillsPickerOpen = false
 	m.skillsPicker = nil
-	total := len(p.rows)
-	m.appendLine(styleAuto.Render(fmt.Sprintf("[skills] %d of %d enabled (next turn will see the updated set)", enabledCount, total)))
-	if err := persistDefaultOn(on); err != nil {
-		m.appendLine(styleError.Render("[skills] persistence failed: " + err.Error()))
-	}
 	m.openSkillsMenu()
 	return m, nil
-}
-
-// persistDefaultOn writes the currently-enabled set into config.toml
-// as `[skills] default_on`. Sorted for deterministic file output so
-// reopening the file in git produces no spurious diffs.
-//
-// Reads the full config first so unrelated sections (theme,
-// providers, retrieval, etc.) round-trip without being clobbered.
-// Save is atomic (tmp + rename) so a crash mid-write can't leave
-// the user with a half-written config.
-func persistDefaultOn(on map[string]bool) error {
-	names := make([]string, 0, len(on))
-	for name := range on {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	cfg, err := config.LoadDefault()
-	if err != nil {
-		return err
-	}
-	cfg.Skills.DefaultOn = names
-	return config.Save(cfg, "")
 }
 
 // stageSkillBodyForPager writes the skill body to a temp file so it
@@ -793,11 +698,10 @@ func renderSkillsPicker(state *skillsPickerState, width int) string {
 	}
 	header := renderMenuHeader("Catalog", hint, width)
 	// Selection semantics — shown above the tab bar on all tabs because the
-	// checkbox is the model-autonomy gate; disk presence alone keeps slash
-	// invocation alive either way. Keep the status legend inline so the Official
+	// checkbox is the model-autonomy gate; project slash invocation also requires approval. Keep the status legend inline so the Official
 	// catalog's installed/enabled wording is self-explanatory.
 	tabIntro := styleMeta.Render(
-		"  Official status: not installed, installed, installed/enabled (available to the model this session). Custom and Bundled rows toggle model access; Custom rows can also be uninstalled (u).")
+		"  Official status: not installed, installed, installed/enabled (available to the model this session). Custom and Bundled rows toggle model access. Project skills also require approval for slash invocation.")
 	body := header + "\n" + tabIntro + "\n\n" + renderSkillsTabs(state.tab) + "\n"
 	if state.filter != "" || state.filterMode {
 		filterLine := "  filter: " + state.filter

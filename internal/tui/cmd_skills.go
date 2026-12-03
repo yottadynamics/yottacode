@@ -6,6 +6,8 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
+	"github.com/yottadynamics/yottacode/internal/agent"
+	"github.com/yottadynamics/yottacode/internal/config"
 	"github.com/yottadynamics/yottacode/internal/skills"
 	"github.com/yottadynamics/yottacode/internal/usercmd"
 )
@@ -38,6 +40,14 @@ func cmdSkills(m Model, args []string) (Model, tea.Cmd) {
 		return cmdSkillsCatalog(m, args[1:])
 	case "show":
 		return cmdSkillsShow(m, args[1:])
+	case "enable":
+		return cmdSkillsToggle(m, args[1:], true)
+	case "disable":
+		return cmdSkillsToggle(m, args[1:], false)
+	case "new":
+		return cmdSkillsNew(m, args[1:])
+	case "validate":
+		return cmdSkillsValidate(m, args[1:])
 	case "uninstall", "remove", "rm":
 		return cmdSkillsUninstall(m, args[1:])
 	case "check":
@@ -47,7 +57,7 @@ func cmdSkills(m Model, args []string) (Model, tea.Cmd) {
 	default:
 		m.appendLine(styleError.Render(
 			"[skills] unknown subcommand " + args[0] +
-				" (try: install <source> [--force], official <name>, show <name>, uninstall <name>, check [name], update [name] [--force])"))
+				" (try: list, install <source> [--force] [--project], official <name>, catalog refresh, show <name>, enable <name>..., disable <name>..., new <slug>, validate <path>, uninstall <name> [--project], check [name] [--remote] [--project], " + skillsUpdateUsage + ")"))
 		return m, nil
 	}
 }
@@ -58,11 +68,13 @@ func cmdSkills(m Model, args []string) (Model, tea.Cmd) {
 // slash dispatcher.
 func cmdSkillsInstall(m Model, args []string) (Model, tea.Cmd) {
 	var source string
-	var force bool
+	var force, project bool
 	for _, a := range args {
 		switch a {
 		case "--force", "-f":
 			force = true
+		case "--project":
+			project = true
 		default:
 			if source == "" {
 				source = a
@@ -70,31 +82,129 @@ func cmdSkillsInstall(m Model, args []string) (Model, tea.Cmd) {
 		}
 	}
 	if source == "" {
-		m.appendLine(styleError.Render("usage: /skills install <source> [--force]"))
+		m.appendLine(styleError.Render("usage: /skills install <source> [--force] [--project]"))
 		return m, nil
 	}
-	res, err := skills.Install(skills.InstallOptions{Source: source, Force: force})
+	opts := skills.InstallOptions{Source: source, Force: force}
+	if project {
+		opts.Scope, opts.Cwd = skills.ScopeProject, m.cwd
+	}
+	res, err := skills.Install(opts)
 	if err != nil {
 		m.appendLine(styleError.Render("[skills] install: " + err.Error()))
 		return m, nil
 	}
+	label := string(res.SourceType)
+	if res.Skill.Source == skills.ScopeProject {
+		label += ", project scope"
+	}
 	m.appendLine(styleAuto.Render(fmt.Sprintf(
-		"[skills] installed %s (%s) at %s", res.Skill.Name, res.SourceType, res.Dir)))
+		"[skills] installed %s (%s) at %s", res.Skill.Name, label, res.Dir)))
 	for _, w := range res.Warnings {
 		m.appendLine(styleError.Render("[skills] warning: " + w))
 	}
-	// Auto-enable trusted/local installs. External URL/GitHub installs may include
-	// scripts, so they land installed-but-disabled until the user reviews and
-	// enables them from the Catalog.
-	m = reloadSkillsRegistry(m)
-	if m.skillTool != nil && (res.SourceType == skills.SourceOfficial || res.SourceType == skills.SourceLocal) {
-		m.skillTool.Enable(res.Skill.Name)
-		m, _ = recomposeSystemPromptWithSkills(m, m.skillTool.Active())
-	} else if m.skillTool != nil && (res.SourceType == skills.SourceGitHub || res.SourceType == skills.SourceURL) {
-		m.skillTool.Disable(res.Skill.Name)
-		m, _ = recomposeSystemPromptWithSkills(m, m.skillTool.Active())
-		m.appendLine(styleMeta.Render("[skills] external skill installed disabled; enable it from /skills Catalog after review"))
+	if note := scriptsNotice(res); note != "" {
+		m.appendLine(styleMeta.Render(note))
 	}
+	return finishSkillsInstall(m, res), nil
+}
+
+func finishSkillsInstall(m Model, res skills.InstallResult) Model {
+	var failed []skills.Skill
+	if err := skills.RecordInstall(m.cwd, res); err != nil {
+		failed = append(failed, res.Skill)
+		m.appendLine(styleError.Render("[skills] save activation preference: " + err.Error()))
+	}
+	m = reloadSkillsRegistry(m, failed...)
+	if usercmd.Reserved[res.Skill.Name] {
+		m.appendLine(styleMeta.Render("[skills] not enabled — the name is reserved"))
+	} else if sk := skills.Find(m.skills, res.Skill.Name); sk != nil && sk.Source != res.Skill.Source {
+		m.appendLine(styleMeta.Render("[skills] installed definition is shadowed by the " + string(sk.Source) + " skill; that skill's activation was not changed"))
+	} else if !skills.AutoEnableInstall(res) {
+		m.appendLine(styleMeta.Render("[skills] external skill installed disabled; review with /skills show " + res.Skill.Name + ", then /skills enable " + res.Skill.Name))
+	}
+	return m
+}
+
+// scriptsNotice summarizes the scripts an install shipped, so the user sees
+// what the agent could run before enabling it. Empty when there are none.
+func scriptsNotice(res skills.InstallResult) string {
+	if len(res.Scripts) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("[skills] %s ships %d script(s) the agent can run: %s",
+		res.Skill.Name, len(res.Scripts), strings.Join(res.Scripts, ", "))
+}
+
+// cmdSkillsToggle persists changes to the selected definitions, not just names.
+func cmdSkillsToggle(m Model, args []string, on bool) (Model, tea.Cmd) {
+	verb := "disable"
+	if on {
+		verb = "enable"
+	}
+	if len(args) == 0 {
+		m.appendLine(styleError.Render("usage: /skills " + verb + " <name>..."))
+		return m, nil
+	}
+	if m.skillTool == nil {
+		m.appendLine(styleError.Render("[skills] not available in this session"))
+		return m, nil
+	}
+	changes := make([]skills.ActivationChange, 0, len(args))
+	for _, name := range args {
+		changes = append(changes, skills.ActivationChange{Skill: skills.Find(m.skillTool.All, name), Name: name, On: on})
+	}
+	if err := skills.SetActivation(m.cwd, changes); err != nil {
+		m.appendLine(styleError.Render("[skills] " + verb + ": " + err.Error()))
+		return reloadSkillsRegistry(m), nil
+	}
+	m = reloadSkillsRegistry(m)
+	m.appendLine(styleAuto.Render(fmt.Sprintf("[skills] %sd %s (next turn will see the updated set)", verb, strings.Join(args, ", "))))
+	return m, nil
+}
+
+// cmdSkillsNew scaffolds a starter SKILL.md under the user skills dir and
+// reloads the registry so the new (still TODO-filled) skill shows in the
+// Catalog. It is not auto-enabled: the template body is a placeholder.
+func cmdSkillsNew(m Model, args []string) (Model, tea.Cmd) {
+	var slug string
+	var force bool
+	for _, a := range args {
+		switch a {
+		case "--force", "-f":
+			force = true
+		default:
+			if slug == "" {
+				slug = a
+			}
+		}
+	}
+	if slug == "" {
+		m.appendLine(styleError.Render("usage: /skills new <slug> [--force]"))
+		return m, nil
+	}
+	res, err := skills.NewSkill(skills.NewSkillOptions{Slug: slug, Force: force})
+	if err != nil {
+		m.appendLine(styleError.Render("[skills] new: " + err.Error()))
+		return m, nil
+	}
+	m.appendLine(styleAuto.Render("[skills] wrote " + res.SkillFile + " — fill in the TODO markers, then /skills validate " + res.Dir))
+	return reloadSkillsRegistry(m), nil
+}
+
+// cmdSkillsValidate runs the loader's parser against a SKILL.md (or skill
+// dir) and reports the result, so authors can lint without leaving the TUI.
+func cmdSkillsValidate(m Model, args []string) (Model, tea.Cmd) {
+	if len(args) == 0 {
+		m.appendLine(styleError.Render("usage: /skills validate <path>"))
+		return m, nil
+	}
+	res := skills.Validate(args[0])
+	if res.Err != nil {
+		m.appendLine(styleError.Render(fmt.Sprintf("[skills] %s: %v", res.Path, res.Err)))
+		return m, nil
+	}
+	m.appendLine(styleAuto.Render(fmt.Sprintf("[skills] %s: ok (%s — %s)", res.Path, res.Skill.Name, res.Skill.Description)))
 	return m, nil
 }
 
@@ -113,17 +223,52 @@ func cmdSkillsInstallOfficial(m Model, args []string) (Model, tea.Cmd) {
 // Read-only — no registry reload needed.
 func cmdSkillsCheck(m Model, args []string) (Model, tea.Cmd) {
 	opts := skills.CheckOptions{}
-	if len(args) > 0 {
-		opts.Name = args[0]
+	var project bool
+	for _, a := range args {
+		switch a {
+		case "--remote":
+			opts.Remote = true
+		case "--project":
+			project = true
+		default:
+			if opts.Name == "" {
+				opts.Name = a
+			}
+		}
+	}
+	if project {
+		root, err := skills.ScopeRoot(skills.ScopeProject, m.cwd)
+		if err != nil {
+			m.appendLine(styleError.Render("[skills] check: " + err.Error()))
+			return m, nil
+		}
+		opts.Scope, opts.DestRoot = skills.ScopeProject, root
+	}
+	if opts.Remote {
+		// Re-fetching every tracked source is network-bound; run it off the
+		// UI goroutine so the TUI stays responsive.
+		m.appendLine(styleMeta.Render("[skills] checking upstream sources…"))
+		return m, runSkillsReportCmd("check", func() (string, error) {
+			results, err := skills.Check(opts)
+			if err != nil {
+				return "", err
+			}
+			return formatCheckResults(results), nil
+		})
 	}
 	results, err := skills.Check(opts)
 	if err != nil {
 		m.appendLine(styleError.Render("[skills] check: " + err.Error()))
 		return m, nil
 	}
+	m.appendLine(formatCheckResults(results))
+	return m, nil
+}
+
+// formatCheckResults renders one line per skill for /skills check.
+func formatCheckResults(results []skills.CheckResult) string {
 	if len(results) == 0 {
-		m.appendLine("(no user-installed skills)")
-		return m, nil
+		return "(no installed skills)"
 	}
 	maxName := 4
 	for _, r := range results {
@@ -134,40 +279,116 @@ func cmdSkillsCheck(m Model, args []string) (Model, tea.Cmd) {
 	var b strings.Builder
 	for _, r := range results {
 		fmt.Fprintf(&b, "  %-*s  %s", maxName, r.Name, r.Status)
-		if r.Error != "" {
+		if note := r.Note(); note != "" {
 			b.WriteString("  (")
-			b.WriteString(r.Error)
+			b.WriteString(note)
 			b.WriteString(")")
 		}
 		b.WriteByte('\n')
 	}
-	m.appendLine(strings.TrimRight(b.String(), "\n"))
+	return strings.TrimRight(b.String(), "\n")
+}
+
+// skillsReportMsg delivers the output of a slow slash subcommand (one that
+// touches the network) back to the UI goroutine.
+type skillsReportMsg struct {
+	cmd  string
+	text string
+	err  error
+}
+
+// runSkillsReportCmd runs fn off the UI goroutine and reports its text (or
+// error) as a skillsReportMsg.
+func runSkillsReportCmd(name string, fn func() (string, error)) tea.Cmd {
+	return func() tea.Msg {
+		text, err := fn()
+		return skillsReportMsg{cmd: name, text: text, err: err}
+	}
+}
+
+func handleSkillsReport(m Model, msg skillsReportMsg) (Model, tea.Cmd) {
+	if msg.err != nil {
+		m.appendLine(styleError.Render("[skills] " + msg.cmd + ": " + msg.err.Error()))
+		return m, nil
+	}
+	m.appendLine(msg.text)
 	return m, nil
 }
 
-// cmdSkillsUpdate parses [name] [--force], runs the updater, prints
-// per-skill status, and reloads the in-session registry so any newly
-// installed bytes flow to the next turn.
+const skillsUpdateUsage = "update [name] [--force] [--dry-run [--diff]] [--project]"
+
+// cmdSkillsUpdate validates arguments and prints per-skill status with optional
+// previews. After a real update it reloads the registry so newly installed
+// bytes flow to the next turn.
 func cmdSkillsUpdate(m Model, args []string) (Model, tea.Cmd) {
+	if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") {
+		m.appendLine("usage: /skills " + skillsUpdateUsage + "\n--diff previews available changes and requires --dry-run.")
+		return m, nil
+	}
 	opts := skills.UpdateOptions{}
+	var project bool
 	for _, a := range args {
 		switch a {
 		case "--force", "-f":
 			opts.Force = true
+		case "--dry-run", "-n":
+			opts.DryRun = true
+		case "--diff":
+			opts.Diff = true
+		case "--project":
+			project = true
 		default:
-			if opts.Name == "" {
-				opts.Name = a
+			if strings.HasPrefix(a, "-") {
+				m.appendLine(styleError.Render(fmt.Sprintf("[skills] update: unknown flag %q", a)))
+				return m, nil
 			}
+			if opts.Name != "" {
+				m.appendLine(styleError.Render(fmt.Sprintf("[skills] update: unexpected argument %q (expected at most one skill name)", a)))
+				return m, nil
+			}
+			opts.Name = a
 		}
+	}
+	if opts.Diff && !opts.DryRun {
+		m.appendLine(styleError.Render("[skills] update: --diff requires --dry-run"))
+		return m, nil
+	}
+	if project {
+		root, err := skills.ScopeRoot(skills.ScopeProject, m.cwd)
+		if err != nil {
+			m.appendLine(styleError.Render("[skills] update: " + err.Error()))
+			return m, nil
+		}
+		opts.Scope, opts.DestRoot = skills.ScopeProject, root
+	}
+	if opts.DryRun {
+		// A dry run still fetches every source; keep it off the UI goroutine.
+		// Nothing on disk changes, so there is nothing to reload afterwards.
+		m.appendLine(styleMeta.Render("[skills] fetching upstream sources (dry run)…"))
+		return m, runSkillsReportCmd("update", func() (string, error) {
+			results, err := skills.Update(opts)
+			if err != nil {
+				return "", err
+			}
+			return formatUpdateResults(results), nil
+		})
 	}
 	results, err := skills.Update(opts)
 	if err != nil {
 		m.appendLine(styleError.Render("[skills] update: " + err.Error()))
 		return m, nil
 	}
+	m.appendLine(formatUpdateResults(results))
 	if len(results) == 0 {
-		m.appendLine("(no tracked skills to update)")
 		return m, nil
+	}
+	return reloadSkillsRegistry(m), nil
+}
+
+// formatUpdateResults renders each status row followed by its optional preview.
+func formatUpdateResults(results []skills.UpdateResult) string {
+	if len(results) == 0 {
+		return "(no tracked skills to update)"
 	}
 	maxName := 4
 	for _, r := range results {
@@ -184,9 +405,12 @@ func cmdSkillsUpdate(m Model, args []string) (Model, tea.Cmd) {
 			b.WriteString(")")
 		}
 		b.WriteByte('\n')
+		if r.Diff != "" {
+			b.WriteString(r.Diff)
+			b.WriteByte('\n')
+		}
 	}
-	m.appendLine(strings.TrimRight(b.String(), "\n"))
-	return reloadSkillsRegistry(m), nil
+	return strings.TrimRight(b.String(), "\n")
 }
 
 // cmdSkillsCatalog handles catalog maintenance subcommands. Browsing the
@@ -237,49 +461,58 @@ func cmdSkillsShow(m Model, args []string) (Model, tea.Cmd) {
 func renderSkillForTranscript(sk skills.Skill) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# %s\n_%s — %s_\n", sk.Name, sk.Source, sk.SourcePath)
-	if author := strings.TrimSpace(sk.Metadata["author"]); author != "" {
-		fmt.Fprintf(&b, "Author: %s\n", author)
-	}
-	if src := strings.TrimSpace(sk.Metadata["source-url"]); src != "" {
-		fmt.Fprintf(&b, "Source: %s\n", src)
+	for _, l := range sk.DetailLines() {
+		b.WriteString(l)
+		b.WriteByte('\n')
 	}
 	b.WriteByte('\n')
 	b.WriteString(sk.Body)
 	return b.String()
 }
 
-// cmdSkillsUninstall removes a user-scope skill and refreshes the
-// session. Built-in and project skills are out of scope (the installer
-// package enforces this) — the error from skills.Uninstall is the
-// user-facing signal.
+// cmdSkillsUninstall removes a user-scope skill (or a project-scope skill
+// with --project) and refreshes the session.
 func cmdSkillsUninstall(m Model, args []string) (Model, tea.Cmd) {
-	if len(args) == 0 {
-		m.appendLine(styleError.Render("usage: /skills uninstall <name>"))
+	var name string
+	var project bool
+	for _, a := range args {
+		switch a {
+		case "--project":
+			project = true
+		default:
+			if name == "" {
+				name = a
+			}
+		}
+	}
+	if name == "" {
+		m.appendLine(styleError.Render("usage: /skills uninstall <name> [--project]"))
 		return m, nil
 	}
-	path, err := skills.Uninstall(args[0])
+	scope := skills.ScopeUser
+	if project {
+		scope = skills.ScopeProject
+	}
+	path, err := skills.UninstallScoped(name, scope, m.cwd)
 	if err != nil {
 		m.appendLine(styleError.Render("[skills] uninstall: " + err.Error()))
 		return m, nil
 	}
-	m.appendLine(styleAuto.Render("[skills] removed " + path))
-	return reloadSkillsRegistry(m), nil
+	return finishSkillsUninstall(m, name, scope, path), nil
 }
 
-// reloadSkillsRegistry re-runs the disk scan and rewires every
-// in-session structure that holds a copy of the loaded set:
-//
-//   - m.skillTool.All — the model-facing universe (preserved
-//     enablement is dropped intentionally; an installed-then-removed
-//     skill shouldn't leave a dangling "enabled" entry).
-//   - m.skills — the welcome-card / /help mirror.
-//   - m.skillSlash — the /<skill-name> slash dispatch list.
-//
-// The system prompt is also recomposed so any newly enabled skill
-// reaches the next turn. Warnings from LoadAll are surfaced into the
-// transcript so a malformed skill installed by the same command
-// doesn't fail silently.
-func reloadSkillsRegistry(m Model) Model {
+func finishSkillsUninstall(m Model, name string, scope skills.Scope, path string) Model {
+	m.appendLine(styleAuto.Render("[skills] removed " + path))
+	if err := skills.ForgetActivation(m.cwd, name, scope); err != nil {
+		m.appendLine(styleError.Render("[skills] persistence scrub failed: " + err.Error()))
+	}
+	return reloadSkillsRegistry(m)
+}
+
+// reloadSkillsRegistry resolves the new active set before publishing it to
+// the agent. If an install couldn't save its preference, keep that installed
+// scope disabled in this session instead of reusing a legacy default.
+func reloadSkillsRegistry(m Model, failedInstall ...skills.Skill) Model {
 	res, err := skills.LoadAll(m.cwd, usercmd.Reserved)
 	if err != nil {
 		m.appendLine(styleError.Render("[skills] reload: " + err.Error()))
@@ -288,17 +521,53 @@ func reloadSkillsRegistry(m Model) Model {
 	for _, w := range res.Warnings {
 		m.appendLine(styleError.Render("[skills] " + w))
 	}
+	prefs, err := config.LoadSkillPreferences()
+	if err != nil {
+		m.appendLine(styleError.Render("[skills] read activation preferences: " + err.Error()))
+		prefs = config.SkillsConfig{}
+	}
 	if m.skillTool != nil {
-		// SetAll, not a direct field write: the agent goroutine may be
-		// reading All via Active() while this reload runs.
-		m.skillTool.SetAll(res.Skills)
+		on := skills.ActiveSet(m.cwd, res.Skills, prefs)
+		for _, failed := range failedInstall {
+			if sk := skills.Find(res.Skills, failed.Name); sk != nil && sk.Source == failed.Source {
+				delete(on, failed.Name)
+			}
+		}
+		m.skillTool.Replace(m.cwd, res.Skills, on)
 	}
 	m.skills = res.Skills
-	m.skillSlash = buildSkillSlash(res.Skills)
+	return refreshSkillExposure(m)
+}
+
+func refreshSkillExposure(m Model) Model {
+	var active []skills.Skill
 	if m.skillTool != nil {
-		m, _ = recomposeSystemPromptWithSkills(m, m.skillTool.Active())
+		active = m.skillTool.Active()
+	}
+	m.skillSlash = buildSessionSkillSlash(m.skills, active)
+	if m.skillTool != nil {
+		m, _ = recomposeSystemPromptWithSkills(m, active)
 	}
 	return m
+}
+
+func initialSkillSlash(loaded []skills.Skill, tool *agent.SkillTool) []slashCommand {
+	if tool == nil {
+		return buildSessionSkillSlash(loaded, nil)
+	}
+	return buildSessionSkillSlash(loaded, tool.Active())
+}
+
+// Non-project skills retain explicit user slash invocation even when hidden
+// from the model. Unapproved project definitions must not replace that slash.
+func buildSessionSkillSlash(loaded, active []skills.Skill) []slashCommand {
+	var exposed []skills.Skill
+	for _, sk := range loaded {
+		if sk.Source != skills.ScopeProject || skills.Find(active, sk.Name) != nil {
+			exposed = append(exposed, sk)
+		}
+	}
+	return buildSkillSlash(exposed)
 }
 
 // buildSkillSlash converts loaded Agent Skills into the slashCommand
@@ -340,6 +609,10 @@ func buildSkillSlash(loaded []skills.Skill) []slashCommand {
 // the user can pass context ("/remote-ops on prod-app-01").
 func skillCommandRun(sk skills.Skill) func(Model, []string) (Model, tea.Cmd) {
 	return func(m Model, args []string) (Model, tea.Cmd) {
+		if sk.Source == skills.ScopeProject && (m.skillTool == nil || !m.skillTool.IsEnabled(sk.Name)) {
+			m.appendLine(styleError.Render("[skills] project skill is not enabled"))
+			return m, nil
+		}
 		if m.turnActive {
 			m.appendLine(styleError.Render("[/" + sk.Name + "] a turn is already running — wait for it to finish or press Esc to cancel"))
 			return m, nil

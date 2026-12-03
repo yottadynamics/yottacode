@@ -257,6 +257,45 @@ yottacode memory forget --scope <user|project> <name>
 
 Use the TUI `/memory` picker to edit `USER.md` / `YOTTACODE.md` and browse agent-managed memories in `vim`. See [Memory](../memory.md) for the full layout and the `memory_save` / `memory_forget` tools the agent uses to curate this layer.
 
+## Manage Agent Skills
+
+Use `yottacode skills` to install, inspect, check, or update skills without opening a session. Run `yottacode skills --help` for subcommands and `yottacode skills update --help` for update flags. In a session, see [Agent Skills in the TUI](tui-slash-commands.md#agent-skills).
+
+```bash
+yottacode skills list
+yottacode skills list --scope project --enabled --json
+yottacode skills check --project                       # local drift and source-approval status; offline
+yottacode skills check --project --remote              # also check recorded sources
+yottacode skills update --project --dry-run --diff     # preview tracked project updates
+```
+
+`list` is offline and read-only. By default it shows the effective definition for each name: project overrides user, and user overrides bundled, even if the winning definition is disabled. Use `--scope user`, `--scope project`, or `--scope bundled` to see that scope's definitions, including shadowed ones. `--enabled` tests each listed definition against saved activation preferences and its current contents, not live session state. An enabled row in a scope-filtered listing can still be shadowed.
+
+The table shows name, scope, enablement, local lockfile status, and description. For installed skills, `ok` means the files match the lockfile, `modified` means they differ, `untracked` means there's no entry, and `hash-error` means the files couldn't be hashed. This column measures drift, not source approval or activation. `--json` writes inventory records to stdout, including the full description, path, and any shipped scripts. Inventory warnings go to stderr, not into the JSON. If a lockfile can't be read or parsed, status is unknown for that scope; other scopes can still report their status. The plain-text table omits its header when piped.
+
+Set up shell completion with `yottacode completion --help`. For `skills uninstall`, completion suggests user installs by default. Type `--project` before completing the name to see only project installs, including those with the same name as a user install. `show` resolves the effective definition.
+
+`check` and `update` default to user installs; pass `--project` to use the current checkout's installs and lockfile. Add a skill name to target just that skill. `check --remote` compares the recorded source to the lockfile hash independently of local drift. `update --dry-run --diff` instead previews the fetched changes against the current install without writing the skill or lockfile. `--diff` requires `--dry-run`. An apply that reports `unchanged` leaves the installed files, lockfile, and approvals alone, even with `--force`. For preview details, see [Provenance and updates](tui-slash-commands.md#provenance-and-updates).
+
+Project lockfiles use `sha256-git-v1:`. It hashes regular-file paths, exact contents, and the owner execute bit (Git’s `100644` vs. `100755`). It ignores directory modes, empty directories, and group/other execute bits so checkout metadata does not cause drift. It reads the bundle on disk, not the Git index: extra files, including hidden files, count, and checkout filters that change file bytes can still cause drift. User lockfiles and saved on-disk activation approvals use the stricter `sha256-v2:` fingerprint, which also covers empty directories and every execute bit on files and subdirectories. Neither format hashes timestamps or other permission bits. The lockfile and staging directories are beside the bundle, not inside it.
+
+**Migrating old fingerprints:** A `sha256:` entry predates hidden-file and execute-bit coverage; a project `sha256-v2:` entry relies on metadata Git does not preserve. Neither is a clean lockfile baseline for its scope. Verify the source, review its files, and preserve any local edits before explicitly reinstalling with `yottacode skills install <source> --force` (add `--project` for a project install). `update --force` does not migrate old fingerprints. Saved activation approvals based on `sha256-v2:` do not need migration; older approvals based on `sha256:` no longer match. To approve the current copy, review it and run `yottacode skills enable <name>`; you do not need to reinstall just to approve it. The normal auto-enable rules for explicit installs still apply.
+
+**Update results:** `updated` means a replacement was installed; `unchanged` means the fetched fingerprint matched the installed copy; `update-available` is a dry-run result; `skipped-user-modified` means local drift prevented the update. Apply rechecks the install after fetching and again before replacement. Install and update also verify the actual destination-side staging copy against the strict scratch fingerprint before publishing. A mismatch aborts without replacing the bundle or lockfile. `--force` allows overwriting drift already present before the fetch, not a new edit detected during fetch or staging. Without `--force`, newly detected drift is skipped; with `--force`, a detected concurrent change reports `error` and asks you to retry after reviewing the local copy.
+
+`skills update` prints per-skill results and exits nonzero if any row reports `error`, including in a dry run. An ordinary `unchanged` or `skipped-user-modified` result does not cause failure. In a mixed batch, successful updates are not undone because another skill failed.
+
+### Use or update skills in a fresh checkout
+
+The same steps apply to existing project installs made before source and activation approvals were tracked.
+
+- **To use the checked-in copy:** Review it with `yottacode skills show <name>` from the checkout and inspect its scripts and other resources. Then run `yottacode skills enable <name>` for future sessions. You don't need to reinstall or approve a source to use the checked-in files. Activation is saved in `~/.yottacode/config.toml` for the selected definition and, for project skills, this checkout only. A local edit or an update that changes an explicitly approved bundle requires review and re-enablement; a matching lockfile hash does not grant activation.
+- **To fetch from its recorded source:** Project lockfiles record provenance, not permission to fetch. `check --project` can report `unapproved-source` even when offline; `check --project --remote` and `update --project` (including `--dry-run`) won't fetch without a matching local approval. Verify the source independently, preserve any local changes you want to keep, then explicitly reinstall with `yottacode skills install --project <source>` (add `--force` to replace the existing copy). The approval is stored under `~/.yottacode/skill-source-approvals/` and binds the canonical checkout, skill name, source type, locator, and resolved target. Trusting the folder or enabling the skill does not grant source approval; `update --force` does not bypass it.
+
+Explicit local-path and `official/<name>` installs normally enable the installed definition. GitHub and direct URL installs (including skills.sh URLs) start disabled, even when replacing the same definition; review the new copy and enable it separately. Project source URLs must not contain user info, a query, or a fragment. Skill downloads reject cross-origin redirects and send `GITHUB_TOKEN` only to the public HTTPS GitHub API origin. Use real directories for a project's `.yottacode/skills/` path, not symlinks.
+
+**Migrating from `[skills] default_on`:** Bare names remain a compatibility fallback for user and bundled skills, not project skills. To migrate, use `show` and `enable` in the directory where the intended definition wins, then remove the migrated name from `default_on` if you no longer want that fallback in other scopes. `show`, `enable`, and `disable` have no scope selector: they resolve the effective definition, and disabling a loaded skill does not turn off every same-named copy. To target a shadowed user or bundled definition, work from a directory where it is effective. If a GitHub/URL project install or update rejects a legacy `default_on` name, remove that name from the legacy list in `~/.yottacode/config.toml` before retrying; disabling the project definition does not clear the bare entry.
+
 ## Worktrees
 
 ```bash

@@ -273,6 +273,18 @@ func (b *Builder) Build(ctx context.Context, spec SessionSpec) (*Runtime, error)
 		rt.Warnings = append(rt.Warnings, "skills: "+w)
 	}
 	rt.Skills = skillsRes.Skills
+	cwdRef := agent.NewCwdRef(cwd)
+	rt.CwdRef = cwdRef
+	skillTool := &agent.SkillTool{Cwd: cwdRef}
+	prefs, err := config.LoadSkillPreferences()
+	if err != nil {
+		rt.Warnings = append(rt.Warnings, "skills: read activation preferences: "+err.Error())
+		prefs = config.SkillsConfig{}
+	}
+	skillTool.Replace(cwd, skillsRes.Skills, skills.ActiveSet(cwd, skillsRes.Skills, prefs))
+	for _, w := range skills.LegacyWarnings(skillsRes.Skills, prefs) {
+		rt.Warnings = append(rt.Warnings, "skills: "+w)
+	}
 
 	expSet := experimental.NewSet()
 	for name, on := range fileCfg.Experimental {
@@ -371,7 +383,7 @@ func (b *Builder) Build(ctx context.Context, spec SessionSpec) (*Runtime, error)
 	rt.RoutingAuto = routingAuto
 
 	rt.RawSystemPrompt = baseSys
-	composedBase := appendSkillsSection(composeSystemPrompt(baseSys, ad.Profile()), skillsRes.Skills)
+	composedBase := appendSkillsSection(composeSystemPrompt(baseSys, ad.Profile()), skillTool.Active())
 	rt.BaseSystemPrompt = composedBase
 	// Bodies are re-selected per turn (see Loaded.ForColdStart); rt.Mem
 	// keeps the full set for that selection.
@@ -383,13 +395,14 @@ func (b *Builder) Build(ctx context.Context, spec SessionSpec) (*Runtime, error)
 	}
 	rt.Permissions = perms
 
-	cwdRef := agent.NewCwdRef(cwd)
-	rt.CwdRef = cwdRef
-
+	denyWrites := agent.DefaultDenyPaths(cwd)
+	if path, err := config.DefaultPath(); err == nil {
+		denyWrites = append(denyWrites, path)
+	}
 	writeOpts := agent.WritePathOptions{
 		Cwd:          cwdRef,
 		AllowedPaths: splitCSV(opts.AllowPaths),
-		DenyExact:    agent.DefaultDenyPaths(cwd),
+		DenyExact:    denyWrites,
 	}
 	denyReads := agent.DefaultDenyReadPaths(cwd)
 
@@ -660,20 +673,6 @@ func (b *Builder) Build(ctx context.Context, spec SessionSpec) (*Runtime, error)
 	})
 	reg.Register(&agent.IntegrateTool{Cwd: cwdRef, Enabled: dispatchEnabled, Tasks: subagentTasks})
 
-	skillTool := &agent.SkillTool{All: skillsRes.Skills}
-	defaultOn := map[string]bool{}
-	loadedNames := map[string]bool{}
-	for _, sk := range skillsRes.Skills {
-		loadedNames[sk.Name] = true
-	}
-	for _, name := range fileCfg.Skills.DefaultOn {
-		if !loadedNames[name] {
-			rt.Warnings = append(rt.Warnings, "skills: [skills] default_on references unknown skill "+name+" — ignoring")
-			continue
-		}
-		defaultOn[name] = true
-	}
-	skillTool.SetEnabled(defaultOn)
 	reg.Register(skillTool)
 	rt.SkillTool = skillTool
 

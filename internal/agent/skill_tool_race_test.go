@@ -52,3 +52,28 @@ func TestSkillTool_ConcurrentAccess(t *testing.T) {
 
 	wg.Wait()
 }
+
+func TestSkillToolReplaceNeverPublishesReplacementWithOldEnablement(t *testing.T) {
+	old := []skills.Skill{{Name: "same", Body: "approved"}}
+	replacement := []skills.Skill{{Name: "same", Body: "unapproved"}}
+	tool := &SkillTool{}
+	tool.Replace("", old, map[string]bool{"same": true})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 1000 {
+			tool.Replace("", replacement, nil)
+			tool.Replace("", old, map[string]bool{"same": true})
+		}
+	}()
+	exposed := false
+	for range 1000 {
+		for _, sk := range tool.Active() {
+			exposed = exposed || sk.Body == "unapproved"
+		}
+	}
+	<-done
+	if exposed {
+		t.Fatal("replacement was published with old activation")
+	}
+}

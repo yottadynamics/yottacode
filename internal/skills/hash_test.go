@@ -74,18 +74,26 @@ func TestHashInstalledDir_DetectsPathChange(t *testing.T) {
 	}
 }
 
-// TestHashInstalledDir_IgnoresLockfile guards against a future
-// refactor that places the lockfile alongside per-skill dirs.
-// Lockfile presence/content must never affect the per-skill hash.
-func TestHashInstalledDir_IgnoresLockfile(t *testing.T) {
-	dir := seedSkill(t, "alpha")
-	h1, _ := HashInstalledDir(dir)
-	if err := os.WriteFile(filepath.Join(dir, LockfileName), []byte(`{"junk":1}`), 0o600); err != nil {
+// The management lockfile lives alongside skills; a file of the same
+// name inside a skill is bundle data, not management metadata.
+func TestHashInstalledDir_LockfileBoundary(t *testing.T) {
+	parent := t.TempDir()
+	dir := filepath.Join(parent, "alpha")
+	if err := os.Mkdir(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	h2, _ := HashInstalledDir(dir)
-	if h1 != h2 {
-		t.Error("lockfile presence changed the hash")
+	baseline := fingerprintHash(t, dir)
+	if err := os.WriteFile(filepath.Join(parent, LockfileName), []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if fingerprintHash(t, dir) != baseline {
+		t.Fatal("management lockfile changed the skill hash")
+	}
+	if err := os.WriteFile(filepath.Join(dir, LockfileName), []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if fingerprintHash(t, dir) == baseline {
+		t.Fatal("file inside the skill was not hashed")
 	}
 }
 

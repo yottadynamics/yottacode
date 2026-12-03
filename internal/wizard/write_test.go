@@ -3,8 +3,11 @@ package wizard
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/yottadynamics/yottacode/internal/config"
 )
@@ -146,6 +149,220 @@ func TestApplyForceBackup(t *testing.T) {
 	}
 	if _, err := os.Stat(out.BackupPath); err != nil {
 		t.Errorf("backup path %q missing: %v", out.BackupPath, err)
+	}
+}
+
+func TestApplyForceKeepsEarlierBackup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "config.toml")
+		opts := WriteOptions{ConfigPath: path, EnvPath: filepath.Join(dir, ".env"), Force: true, SkipEnvWrite: true}
+		const original = "# original config\n"
+		if err := os.WriteFile(path, []byte(original), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		plan := newAnthropicPlan()
+		first, err := Apply(plan, opts)
+		if err != nil || !first.WroteBackup {
+			t.Fatalf("first Apply: %+v, %v", first, err)
+		}
+		intermediate, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		plan.EmbeddingModel = "setup-test-model"
+		second, err := Apply(plan, opts)
+		if err != nil || !second.WroteBackup || second.BackupPath == first.BackupPath {
+			t.Fatalf("second Apply did not create a distinct backup: %+v, %v", second, err)
+		}
+		for _, file := range []struct{ path, want string }{
+			{first.BackupPath, original},
+			{second.BackupPath, string(intermediate)},
+			{path, plan.RenderTOML()},
+		} {
+			body, err := os.ReadFile(file.path)
+			if err != nil || string(body) != file.want {
+				t.Fatalf("%s: unexpected content %q, %v", file.path, body, err)
+			}
+			info, err := os.Stat(file.path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if info.Mode().Perm() != 0o600 {
+				t.Errorf("%s: mode = %o, want 0600", file.path, info.Mode().Perm())
+			}
+		}
+	})
+}
+
+func TestApplyPreservesLiveSkillPreferences(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		force bool
+	}{
+		{name: "merge"},
+		{name: "force", force: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("HOME", t.TempDir())
+			path, err := config.DefaultPath()
+			if err != nil {
+				t.Fatal(err)
+			}
+			plan := newAnthropicPlan()
+			opts := WriteOptions{ConfigPath: path, EnvPath: filepath.Join(filepath.Dir(path), ".env"), SkipEnvWrite: true}
+			if _, err := Apply(plan, opts); err != nil {
+				t.Fatal(err)
+			}
+			if err := config.EditSkillPreferences(func(p *config.SkillsConfig) {
+				p.DefaultOn = []string{"removed"}
+				p.Approvals = []config.SkillApproval{{Name: "revoked", Scope: "user", Digest: "old"}}
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			// Hold the writer lock with a preference edit in flight. Setup must
+			// wait, then preserve the edit rather than the pre-edit snapshot.
+			editing, release, edited := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+			want := config.SkillsConfig{
+				DefaultOn: []string{"enabled"},
+				Approvals: []config.SkillApproval{{Name: "approved", Scope: "user", Digest: "new"}},
+			}
+			go func() {
+				edited <- config.EditSkillPreferences(func(p *config.SkillsConfig) {
+					close(editing)
+					<-release
+					*p = want
+				})
+			}()
+			select {
+			case <-editing:
+			case err := <-edited:
+				t.Fatalf("edit did not reach callback: %v", err)
+			}
+			opts.Force = tc.force
+			plan.RetrievalStrategy = "auto"
+			plan.EmbeddingModel = "setup-test-model"
+			type result struct {
+				out WriteOutcome
+				err error
+			}
+			started, applied := make(chan struct{}), make(chan result, 1)
+			go func() {
+				close(started)
+				out, err := Apply(plan, opts)
+				applied <- result{out, err}
+			}()
+			<-started
+			select {
+			case r := <-applied:
+				close(release)
+				<-edited
+				t.Fatalf("Apply returned while the edit held the config lock: %+v, %v", r.out, r.err)
+			case <-time.After(100 * time.Millisecond):
+				close(release)
+			}
+			if err := <-edited; err != nil {
+				t.Fatal(err)
+			}
+			r := <-applied
+			if r.err != nil || !r.out.WroteConfig || r.out.WroteBackup != tc.force {
+				t.Fatalf("Apply: %+v, %v", r.out, r.err)
+			}
+			got, err := config.Load(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(got.Skills, want) || got.Retrieval.EmbeddingModel != plan.EmbeddingModel {
+				t.Fatalf("setup lost its config update or the live skill settings: skills=%+v model=%q", got.Skills, got.Retrieval.EmbeddingModel)
+			}
+			if tc.force {
+				backup, err := config.Load(r.out.BackupPath)
+				if err != nil || !reflect.DeepEqual(backup.Skills, want) || backup.Retrieval.EmbeddingModel == plan.EmbeddingModel {
+					t.Fatalf("backup did not capture pre-setup config: skills=%+v model=%q error=%v", backup.Skills, backup.Retrieval.EmbeddingModel, err)
+				}
+			}
+		})
+	}
+}
+
+func TestApplyForceBacksUpMalformedConfig(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.toml")
+	const malformed = "[invalid\n"
+	if err := os.WriteFile(path, []byte(malformed), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	opts := WriteOptions{ConfigPath: path, EnvPath: filepath.Join(dir, ".env"), SkipEnvWrite: true}
+	plan := newAnthropicPlan()
+	if out, err := Apply(plan, opts); err == nil || out.WroteConfig || out.WroteBackup {
+		t.Fatalf("merge should refuse malformed TOML: %+v, %v", out, err)
+	}
+	opts.Force = true
+	out, err := Apply(plan, opts)
+	if err != nil || !out.WroteConfig || !out.WroteBackup {
+		t.Fatalf("forced Apply: %+v, %v", out, err)
+	}
+	backup, err := os.ReadFile(out.BackupPath)
+	if err != nil || string(backup) != malformed {
+		t.Fatalf("backup = %q, %v; want original malformed bytes", backup, err)
+	}
+	if _, err := config.Load(path); err != nil {
+		t.Fatalf("loading replacement: %v", err)
+	}
+}
+
+func TestApplyForceRecoversInvalidSkills(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{name: "malformed table", body: `skills = "not a table"`},
+		{name: "invalid default_on", body: `[skills]
+default_on = true
+
+[[skills.approvals]]
+name = "previously-approved"
+scope = "user"
+digest = "old"
+`},
+		{name: "unknown key", body: `[skills]
+default_on = ["previously-enabled"]
+unknown = true
+`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "config.toml")
+			original := "# preserve these original bytes\n" + tc.body
+			if err := os.WriteFile(path, []byte(original), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			opts := WriteOptions{ConfigPath: path, EnvPath: filepath.Join(dir, ".env"), SkipEnvWrite: true}
+			plan := newAnthropicPlan()
+			if out, err := Apply(plan, opts); err == nil || out.WroteConfig || out.WroteBackup {
+				t.Fatalf("merge should refuse invalid skills: %+v, %v", out, err)
+			}
+			if body, err := os.ReadFile(path); err != nil || string(body) != original {
+				t.Fatalf("merge changed original config: %q, %v", body, err)
+			}
+
+			opts.Force = true
+			out, err := Apply(plan, opts)
+			if err != nil || !out.WroteConfig || !out.WroteBackup {
+				t.Fatalf("forced Apply: %+v, %v", out, err)
+			}
+			if backup, err := os.ReadFile(out.BackupPath); err != nil || string(backup) != original {
+				t.Fatalf("backup = %q, %v; want original bytes", backup, err)
+			}
+			got, err := config.Load(path)
+			if err != nil {
+				t.Fatalf("loading replacement: %v", err)
+			}
+			if len(got.Skills.DefaultOn) != 0 || len(got.Skills.Approvals) != 0 {
+				t.Errorf("replacement retained invalid skill settings: %+v", got.Skills)
+			}
+		})
 	}
 }
 

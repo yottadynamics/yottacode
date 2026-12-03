@@ -273,6 +273,31 @@ func TestDefaultDenyPaths_HonorsYottacodeHomeForMemory(t *testing.T) {
 	}
 }
 
+func TestDefaultDenyPaths_ProtectsSkillSourceApprovals(t *testing.T) {
+	cwd := t.TempDir()
+	home := t.TempDir()
+	override := filepath.Join(cwd, "state")
+	t.Setenv("HOME", home)
+	t.Setenv("YOTTACODE_HOME", "  "+override+"  ")
+
+	opts := WritePathOptions{
+		Cwd:          NewCwdRef(cwd),
+		AllowedPaths: []string{home},
+		DenyExact:    DefaultDenyPaths(cwd),
+	}
+	for _, base := range []string{filepath.Join(home, ".yottacode"), override} {
+		root := filepath.Join(base, "skill-source-approvals")
+		for _, path := range []string{root, filepath.Join(root, "approval.json")} {
+			if err := ValidateWritePath(path, opts); err == nil || !strings.Contains(err.Error(), "is in the deny list") {
+				t.Errorf("ValidateWritePath(%q) = %v, want deny-list rejection", path, err)
+			}
+		}
+		if err := ValidateWritePath(filepath.Join(base, "skills", "sample", "SKILL.md"), opts); err != nil {
+			t.Errorf("writing outside the approval subtree should not be denied: %v", err)
+		}
+	}
+}
+
 func TestDefaultDenyPaths_AllowsProjectMd(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)

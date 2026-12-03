@@ -3,7 +3,6 @@ package skills
 import (
 	"archive/zip"
 	"bytes"
-	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -483,48 +482,9 @@ func TestClassifySource(t *testing.T) {
 	}
 }
 
-// newFakeGitHub spins up a GitHub-Contents-API stand-in. dirListings
-// keys are repo-relative paths (e.g. "skills/sample"); the server
-// answers /repos/owner/repo/contents/<key> with the matching
-// []ghContent. fileBodies keys are the same repo-relative paths; the
-// server answers /raw/<key> with the body. Each ghContent entry has
-// its DownloadURL backfilled to point at the matching /raw/ path.
-func newFakeGitHub(t *testing.T, dirListings map[string]any, fileBodies map[string]string) *httptest.Server {
-	t.Helper()
-	mux := http.NewServeMux()
-	var server *httptest.Server
-	mux.HandleFunc("/repos/", func(w http.ResponseWriter, r *http.Request) {
-		prefix := "/repos/"
-		rest := strings.TrimPrefix(r.URL.Path, prefix)
-		parts := strings.SplitN(rest, "/contents/", 2)
-		if len(parts) != 2 || strings.Count(parts[0], "/") != 1 {
-			http.NotFound(w, r)
-			return
-		}
-		key := strings.Trim(parts[1], "/")
-		listing, ok := dirListings[key]
-		if !ok {
-			http.NotFound(w, r)
-			return
-		}
-		items := listing.([]ghContent)
-		for i := range items {
-			if items[i].Type == "file" {
-				items[i].DownloadURL = server.URL + "/raw/" + items[i].Path
-			}
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(items)
-	})
-	mux.HandleFunc("/raw/", func(w http.ResponseWriter, r *http.Request) {
-		key := strings.TrimPrefix(r.URL.Path, "/raw/")
-		body, ok := fileBodies[key]
-		if !ok {
-			http.NotFound(w, r)
-			return
-		}
-		_, _ = w.Write([]byte(body))
-	})
-	server = httptest.NewServer(mux)
-	return server
+func writeFile(p string, data []byte, mode os.FileMode) error {
+	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+		return err
+	}
+	return os.WriteFile(p, data, mode)
 }

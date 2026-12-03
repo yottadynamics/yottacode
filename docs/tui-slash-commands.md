@@ -27,6 +27,7 @@ Type `/` in the TUI to open the slash-command palette. The palette filters as yo
 | `/browser` | `[clear]` | Show the opt-in persistent browser profile (path and size), or `clear` it: closes the browser session and deletes the profile's cookies and logins. Needs `[browser] persistent_profile = true`; see [browser.md](browser.md#persistent-profile-opt-in) |
 | `/checkpoints` | — | Open the checkpoints picker — also `Esc Esc`. Restore conversation, files, or both to any prior prompt |
 | `/memory` | — | Edit curated memory or browse agent-managed memories |
+| `/skills` | `[subcommand]` | Browse, inspect, enable, install, or update skills. See [Agent Skills](#agent-skills). |
 | `/video` | `[edit\|analyze] <path>` or `prompt <goal>` | Guide media workflows: clean up one recording, or plan an asset-based marketing video from docs/screenshots/clips and render only after approval |
 | `/setup` | — | Suspend the TUI and rerun setup |
 | `/init` | — | Ask the agent to draft or refresh `.yottacode/YOTTACODE.md` |
@@ -264,18 +265,12 @@ Built-in commands like `/help`, `/clear`, `/model`, `/plan` sit above all three 
 
 ## Agent Skills
 
-A **skill** is a reusable capability playbook the agent loads on demand. Names + descriptions are always in the window — carried by the `Skill` tool's schema so the model picks the right skill by keyword match — while the body is loaded only when invoked. Skills are spec-compliant with [agentskills.io](https://agentskills.io/specification), so a skill authored for Claude Code drops in without changes.
-
-### Default policy: off
-
-**Skills are off by default each session.** The model sees no skill list in its system prompt at startup; the SkillTool's `Skill(skill="<name>")` call returns "unknown skill" until you opt in. Open `/skills` to pick which skills to expose — selection lasts the session. A startup line like `[skills] 10 available — type /skills to enable for this session` surfaces the gate.
-
-This trades convenience for context discipline: the model can't ambient-reach for a skill the user didn't ask about, and the prompt stays small.
+A **skill** is a reusable capability playbook. The model sees the names and descriptions of enabled skills and can load their bodies on demand. Skills use the [Agent Skills format](https://agentskills.io/specification).
 
 ### Two ways to invoke
 
-- **Model-side** — once you've enabled it via `/skills`, the agent can call `Skill(skill="<name>")` when a user request matches a skill's described scope. The tool returns the body so the model can apply it in the current turn.
-- **User-side** — type `/<skill-name>` to inject the skill body yourself, optionally with extra context (`/remote-ops tail logs on prod-app-01`). Slash invocations **bypass the enablement gate** because typing the slash IS the selection. The body lands in the next user message and the model continues from there.
+- **Model-side** — only enabled skills are exposed to the model. When the request matches a skill's description, the agent can call `Skill(skill="<name>")` to retrieve its body. With no saved preferences, no skills start enabled.
+- **User-side** — type `/<skill-name>` to send the skill body as part of a user message, optionally with extra context. User and bundled skills can be invoked this way even when disabled for model use. **Project skills must be enabled first** to appear as slash commands or be invoked. An inactive project definition still shadows a same-named user or bundled skill; the slash command does not fall back. `metadata.slash: "false"` disables the slash entry in any scope.
 
 ### The `/skills` menu
 
@@ -283,59 +278,62 @@ This trades convenience for context discipline: the model can't ambient-reach fo
 
 | Item | What it does |
 |---|---|
-| `Catalog` | Open the picker; tabs for Official and Bundled fallback. Official is the default browse/install view and marks already-installed rows inline. |
+| `Catalog` | Open the Official, Bundled, and Custom tabs. Official is the default browse/install view; effective project definitions appear under Custom. |
 | `Install` | Inline textinput for the source string. Submit with Enter, cancel with Esc. |
 | `Uninstall` | Focused list of installed (user-scope) skills; Enter removes the selected one. Built-in and project skills aren't listed. |
-| `Check` | Run the drift report. Output lands in the transcript. |
-| `Update` | Re-fetch every tracked skill from its recorded source. Output lands in the transcript. |
+| `Check` | Check user installs for local drift. Output lands in the transcript. |
+| `Update` | Apply updates to tracked user installs from their recorded sources. For a read-only preview, use `/skills update --dry-run --diff` instead. |
 
 Inside the Catalog picker:
 
 | Key | Action |
 |---|---|
 | `Up` / `Down` | Move cursor within the active tab |
-| `Left` / `Right` / `Tab` | Cycle Official ↔ Bundled (cursor resets) |
+| `Left` / `Right` / `Tab` | Cycle Official → Bundled → Custom (cursor resets; Left cycles backward) |
 | `/` | Filter rows by substring (matches name + description) |
-| `Space` | Installed catalog rows: toggle enablement. Not-yet-installed catalog rows: shows the install hint. Bundled rows: toggle enablement |
-| `a` / `n` | Enable / disable all toggleable rows in the current tab |
-| `Enter` | Official row: install if not installed, otherwise open the installed body in `$PAGER`. Bundled row: open the body in `$PAGER` |
-| `u` | Uninstall the cursor row when it is an installed user-scope Official skill |
-| `r` | Refresh the offline Official catalog metadata from `yottadynamics/yottacode-skills` |
-| `Esc` | Save enablement toggles and close (writes the enabled set to `[skills] default_on` so it survives restart; uninstalls already took effect) |
+| `Space` | Toggle enablement for the selected definition. An uninstalled Official row shows the install hint instead. |
+| `a` / `n` | Enable / disable all visible toggleable rows in the current tab |
+| `Enter` | Official row: install if not installed. Otherwise, open the selected skill's body in `$PAGER`. |
+| `u` | Uninstall the selected user-scope skill from Official or Custom; use `/skills uninstall <name> --project` for a project skill. |
+| `r` | Official: refresh catalog metadata from `yottadynamics/yottacode-skills`. Bundled or Custom: rescan local skills and reload saved approvals. |
+| `Esc` or `c` | Save changed activation choices and close. Uninstalls already took effect. |
 
 While the filter is active: type to narrow rows, `Backspace` edits, `Enter` keeps the filter and resumes row navigation, `Esc` clears the filter and exits filter mode.
 
-The Catalog shows every row with a status column. Official rows show `[not installed]`, `[installed]`, or `[installed/enabled]`; `installed/enabled` means the skill is available to the model this session. Bundled rows show `[ ]` / `[x]` for model access. On commit, the system prompt is recomposed so the next turn sees the updated "Available skills" section.
+Official rows show `[not installed]`, `[installed]`, or `[installed/enabled]`. Bundled and Custom rows use checkboxes for enablement. Pending changes take effect on the next turn after you save them.
 
+### Activation approvals
 
-### Persistent default-on set
+Catalog toggles and `/skills enable` or `/skills disable` save activation preferences under `skills.approvals` in `~/.yottacode/config.toml`. An approval is tied to the selected name and scope, the canonical checkout for a project skill, and the contents of an on-disk bundle. Bundled approvals stay with the embedded skill across releases, not with on-disk overrides of the same name. Enabling a skill does not grant extra tool permissions.
 
-The Catalog picker auto-saves your enablement on Esc — committed toggles are written to `~/.yottacode/config.toml` as `[skills] default_on`, so the next session restores the same set without you re-picking. Matches Claude Code's auto-persisting `/skills` and Hermes Agent's saved enablement.
+**After an edit or update:** If the approved bundle's contents change, including a script-only change, the old approval no longer matches. After editing files outside the TUI, rescan with `r` on the Custom or Bundled tab (or restart) before reviewing and re-enabling. Applying `/skills update` reloads the registry for you; review the resulting files before enabling the changed skill again.
 
-You can also hand-edit the block if you prefer config-as-code:
+**Migrating from `[skills] default_on`:** Legacy bare names still work for user and bundled skills that have no explicit activation record, but never activate a project skill. A stale explicit approval does not fall back to the bare name. Review the effective definition with `/skills show <name>`, then approve it with `/skills enable <name>` or the Catalog. Remove the old bare name from `default_on` if you don't want a fallback for other scopes. `show`, `enable`, and `disable` have no scope selector: run them where the intended definition wins. A project approval never enables another checkout's copy.
 
-```toml
-[skills]
-default_on = ["test-driven-development", "diagnose"]
-```
+### Manage skills in the TUI
 
-Either way, names that don't match any loaded skill produce a stderr warning at startup so a typo surfaces immediately. Without this block (or after un-toggling everything), sessions start with nothing enabled (the small-prompt default).
-
-Uninstalling a user-scope official skill from the Catalog (`u` on an installed Official row) also scrubs its name from `default_on` so the startup warning doesn't fire for an entry the picker itself just removed.
-
-### Install, list, show, uninstall
-
-`/skills` overloads on subcommand — no args opens the picker; the four subcommands mirror the `yottacode skills` CLI tree for in-TUI management.
+`/skills` without arguments opens the menu. Use the subcommands below to manage skills directly.
 
 | Form | What it does |
 |---|---|
-| `/skills install <source> [--force]` | Install a skill from `official/<name>`, a local path, `https://.../SKILL.md` URL, or `owner/repo[/path]` GitHub shorthand. Refuses to overwrite an existing slug unless `--force` is set. In the `/skills` menu, installs run with an inline spinner so network fetches do not look frozen. |
+| `/skills list` | Open the Catalog. For a scope-filtered inventory or JSON, use `yottacode skills list` in your shell. |
+| `/skills install <source> [--force] [--project]` | Install a skill from `official/<name>`, a local path, `https://.../SKILL.md` URL, or `owner/repo[/path]` GitHub shorthand. Refuses to overwrite an existing slug unless `--force` is set. `--project` installs into `<cwd>/.yottacode/skills/` (committable, shared with the team) instead of `~/.yottacode/skills/`. If the skill ships scripts, the install reports how many; use `/skills show <name>` to see their paths for the effective definition. In the `/skills` menu, installs run with an inline spinner so network fetches do not look frozen. |
 | `/skills official <name>` | Shortcut for installing from the public `yottadynamics/yottacode-skills` catalog. Equivalent to `/skills install official/<name>`. |
 | `/skills catalog refresh` | Refresh the offline Official catalog metadata cache from `yottadynamics/yottacode-skills`. Browsing the Catalog itself never contacts GitHub; installs still fetch the selected skill. In the Catalog picker, refresh shows an inline spinner until GitHub responds. |
-| `/skills show <name>` | Print one skill's full body — the same bytes the model receives when it calls `Skill(skill="<name>")`. |
-| `/skills uninstall <name>` | Remove a user-scope skill from `~/.yottacode/skills/`. Built-in and project-scope skills are out of scope (project skills are committed source — remove via git/rm; built-ins are embedded in the binary). |
-| `/skills check [name]` | Report drift between the installed bytes and `~/.yottacode/skills/.lock.json`. Statuses: `ok`, `modified`, `missing-lock`, `orphaned-lock`, `hash-error`. Read-only. |
-| `/skills update [name] [--force]` | Re-fetch from the originally-recorded source. Skips installs whose on-disk hash diverges from the lockfile unless `--force` is set, so hand-edits aren't silently overwritten. The `/skills` menu Update action shows an inline spinner while tracked skills are refetched. |
+| `/skills show <name>` | Print the effective definition's metadata, shipped script paths, and full body, even when disabled. |
+| `/skills uninstall <name> [--project]` | Remove the user install by default, or only the current checkout's install with `--project`. Clears activation for the removed definition; project removal also revokes its source approval. Same-named definitions in other scopes or checkouts keep their own approvals. Bundled skills cannot be removed. |
+| `/skills enable <name>...` | Approve the effective definitions for this session and future sessions, without opening the Catalog. Every name must match a loaded skill; nothing is applied if one doesn't. |
+| `/skills disable <name>...` | Disable the effective definitions without uninstalling them or revoking source approval. If no definition is loaded for a name, clear stale preferences for it (not project approvals in other checkouts). |
+| `/skills new <slug> [--force]` | Scaffold a starter `SKILL.md` under `~/.yottacode/skills/<slug>/` and add it to the registry (not auto-enabled — fill in the TODO markers first). |
+| `/skills validate <path>` | Parse a `SKILL.md` (or skill directory) with the same rules the loader applies and report `ok` or the first error. |
+| `/skills check [name] [--remote] [--project]` | Compare the installed copy to its lockfile hash. Read-only and offline by default. `--remote` also compares the recorded source to the same lockfile hash, independently of local edits. `--project` checks project instead of user installs. See [Provenance and updates](#provenance-and-updates). |
+| `/skills update [name] [--force] [--dry-run [--diff]] [--project]` | Re-fetch from the recorded source. `--dry-run` reports what would change without writing the install or lockfile; add `--diff` to review the changes. Existing local drift is skipped unless you pass `--force`; apply still checks for edits made during the fetch. `--project` targets project instead of user installs. |
+
+Explicit `official/<name>` and local-path installs normally enable the installed definition. GitHub and direct URL installs (including skills.sh URLs) leave it disabled, even on a forced reinstall. Review the installed body and resources before enabling. An install changes activation only for the scope it installs into, not for a same-named definition that shadows it.
+
+### The `yottacode skills` CLI
+
+Use `yottacode skills` to manage skills outside a session. CLI `enable` and `disable` save the same activation preferences for future sessions; in an open TUI, rescan local skills to pick up CLI changes. See the [CLI skill management guide](cli.md#manage-agent-skills) for scope-filtered inventory, completion, and preview examples.
 
 Source shapes:
 
@@ -357,7 +355,7 @@ GitHub-backed installs use repository archives rather than the GitHub Contents A
 
 ### Provenance and updates
 
-Every install records a row in `~/.yottacode/skills/.lock.json`:
+Each scope has its own lockfile: `~/.yottacode/skills/.lock.json` for user installs and `<cwd>/.yottacode/skills/.lock.json` for project installs. Installing a skill records its source and content hash there. For example, a project lockfile entry looks like this:
 
 ```json
 {
@@ -367,7 +365,7 @@ Every install records a row in `~/.yottacode/skills/.lock.json`:
       "name": "remote-ops",
       "source_type": "official",
       "source": "official/remote-ops",
-      "hash": "sha256:…",
+      "hash": "sha256-git-v1:…",
       "installed_at": "2026-05-27T12:00:00Z",
       "trust": "unverified"
     }
@@ -375,9 +373,25 @@ Every install records a row in `~/.yottacode/skills/.lock.json`:
 }
 ```
 
-The lockfile is dot-prefixed so the skill loader skips it. `trust` is reserved for a future signing/trust subsystem and is always `"unverified"` in this release.
+The lockfile is dot-prefixed so the skill loader skips it. The `trust` field is not used to authorize fetching or activation. Project lockfiles can be shared; their source URLs must not contain user info, a query, or a fragment.
 
-`/skills check` compares the on-disk hash of every installed skill to its recorded hash; `/skills update` re-runs the installer against the recorded `source` and refreshes the lockfile entry. The dirty check on `update` ensures a hand-edit is never silently overwritten — you'll see `skipped-user-modified` until you pass `--force` to confirm the overwrite.
+**In a fresh checkout, using the copy and fetching its source are separate decisions.** To use checked-in files, review the body with `/skills show <name>` and inspect shipped resources, then use `/skills enable <name>`. No reinstall is needed. To fetch from a project lockfile, however, you need a local source approval for that checkout, name, and source. Folder trust and activation do not count. If it is missing or the recorded source changed, verify the intended source independently, then use `/skills install <source> --project` (add `--force` if replacing the existing copy; preserve any edits first). This records source approval outside the checkout, under `~/.yottacode/skill-source-approvals/`. A fresh clone or another worktree does not inherit it.
+
+If a GitHub/URL project install or update rejects a legacy name in `[skills] default_on`, remove the bare name from that list in `~/.yottacode/config.toml` before retrying. Disabling the effective project skill does not remove the legacy entry.
+
+Project lockfiles use `sha256-git-v1:`. It hashes regular-file paths, exact contents, and the owner execute bit (Git’s `100644` vs. `100755`). It ignores directory modes, empty directories, and group/other execute bits so checkout metadata does not cause drift. It reads the bundle on disk, not the Git index: extra files, including hidden files, count, and checkout filters that change file bytes can still cause drift. User lockfiles and saved on-disk activation approvals use the stricter `sha256-v2:` fingerprint, which also covers empty directories and every execute bit on files and subdirectories. Neither format hashes timestamps or other permission bits. The lockfile and staging directories are beside the bundle, not inside it. The top-level lockfile `version` is the schema version, not the fingerprint format or a skill version. An author’s optional `metadata.version` is informational: yottacode re-fetches the recorded `source` and compares fingerprints, not version numbers.
+
+**Migrating old fingerprints:** A `sha256:` entry predates hidden-file and execute-bit coverage; a project `sha256-v2:` entry relies on metadata Git does not preserve. Neither is a clean lockfile baseline for its scope. Verify the source, review its files, and preserve any local edits before explicitly reinstalling with `/skills install <source> --force` (add `--project` for a project install). `update --force` does not migrate old fingerprints. Saved activation approvals based on `sha256-v2:` do not need migration; older approvals based on `sha256:` no longer match. To approve the current copy, review it and run `/skills enable <name>`; you do not need to reinstall just to approve it. The normal auto-enable rules for explicit installs still apply.
+
+- **Local drift:** `/skills check` compares the installed copy to the lockfile and reports `ok`, `modified`, `missing-lock`, `orphaned-lock`, or `hash-error`. With `--project`, it can also report `unapproved-source` without contacting the source. The CLI inventory's lockfile status is separate: `ok` there does not mean the source or contents are approved.
+- **Upstream drift:** `/skills check --remote` also fetches tracked sources into scratch space and compares them to the lockfile, not to your working copy. A skill can be `modified` and have `(update available)` at the same time. An old fingerprint is not comparable to the current baseline, so check does not report an upstream change from it. A failed fetch is reported as `(upstream check failed: …)`, not as proof that the source is current. This check may use the network; for a local-path source it reads that path again.
+- **Update preview:** `/skills update <name> --dry-run --diff` compares the current install with the fetched copy without changing the installed files or lockfile. Plain `--dry-run` reports statuses such as `update-available` and `unchanged`; `--diff` is opt-in and requires `--dry-run`. Unless you add `--force`, preview and apply report `skipped-user-modified` for installs with pre-existing local drift. Neither `check --remote --project` nor `update --project` fetches an unapproved project source, even with `--force` on update. Updates also reject a fetched skill whose name differs from the tracked name.
+
+For an available update, the preview shows a bounded `SKILL.md` line diff, old and new `metadata.version` values when declared, and additions and removals in `allowed-tools`. It also summarizes added, removed, and modified paths under `scripts/` and elsewhere in the bundle, including hidden paths and execute-bit changes. Project previews follow the project lockfile rules, so they omit directory metadata and show only owner execute-bit changes. It doesn't print or run scripts, change tool permissions, or show a full content diff of other resources such as `assets/` and `references/`. Sections can be truncated or unavailable.
+
+To apply, run `update` again without `--dry-run` or `--diff`. It fetches again, rechecks the local copy after fetching and before replacement, and refreshes the lockfile when it publishes a replacement. Both install and update verify the actual destination-side staging copy against the strict scratch fingerprint before publishing. A mismatch leaves the existing bundle and lockfile untouched. `--force` allows replacing drift already present before the fetch, not a new edit detected during fetch or staging. Newly detected drift is skipped without `--force`; with `--force`, a detected concurrent change reports `error`. Review the local edit before retrying. Review the installed result before re-enabling it; the preview does not pin the fetched content.
+
+If apply reports `unchanged`, the fetched and installed bundles have the same lockfile fingerprint: no files or lockfile entries are rewritten, and no activation approval is added, changed, or removed. This is true even with `--force`; an unchanged apply does not fix a stale lockfile hash. The CLI prints the same per-skill results and [exits nonzero if any row reports `error`](cli.md#manage-agent-skills).
 
 ### Discovery
 
@@ -402,6 +416,7 @@ description: SSH/scp/rsync playbook for connecting to remote hosts.
 license: MIT
 metadata:
   author: you
+  version: "1.0"
   slash: "true"
 allowed-tools: Bash(ssh:*) Bash(scp:*) Read
 ---
@@ -416,7 +431,8 @@ allowed-tools: Bash(ssh:*) Bash(scp:*) Read
 | `description` | yes | 1-1024 chars; keyword-rich (drives matching) |
 | `license` | no | string or LICENSE.txt reference |
 | `compatibility` | no | ≤500 chars, documentation-only |
-| `metadata` | no | free-form map for host-specific keys |
+| `metadata` | no | free-form map of string keys to string values |
+| `metadata.version` | no | author-supplied version label; the [Agent Skills specification](https://agentskills.io/specification#metadata-field) shows a string such as `"1.0"` and specifies neither SemVer nor version resolution |
 | `metadata.slash` | no | `"false"` opts out of the `/<name>` palette entry; default is exposed |
 | `allowed-tools` | no | **parsed but not enforced in v1** — gated on the per-tool sandbox direction |
 

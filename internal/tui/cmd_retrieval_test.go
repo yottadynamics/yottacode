@@ -266,7 +266,7 @@ func TestCommitSkillsPicker_PreservesActiveTurnPrompt(t *testing.T) {
 	m.fileCfg.Retrieval = config.RetrievalConfig{Enabled: true, TopK: 1, MinScore: 0.05}
 	writeUnderDir(t, filepath.Join(os.Getenv("HOME"), ".yottacode", "memory", "user", "ripgrep.md"),
 		"---\nname: ripgrep\ntype: reference\ndescription: search tools\n---\nUse ripgrep for code search.\n")
-	skill := skills.Skill{Name: "sample", Description: "Test metadata"}
+	skill := *skills.Find(skills.LoadBuiltins(), "brainstorming")
 	m.skillTool = &agent.SkillTool{All: []skills.Skill{skill}}
 	m.skillTool.SetEnabled(map[string]bool{})
 	m.sess.Messages = []adapter.Message{{Role: adapter.RoleSystem, Content: "BASE" + summaryHeading + "retained summary"}}

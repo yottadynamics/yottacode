@@ -8,22 +8,17 @@ package skills
 //   3. GitHub source     owner/repo[/path], github.com URLs, raw GitHub URLs
 //   4. skills.sh page    https://www.skills.sh/<owner>/<repo>/<skill>
 //
-// The installer stages every fetched file in a sibling tempdir, parses
-// the SKILL.md to derive the canonical slug, then atomically renames
-// the staged dir into <DestRoot>/<slug>. On any error the tempdir is
-// torn down and the existing skill (if any) is untouched. The slug on
+// The installer checks fetched files in private scratch space, then stages
+// the verified copy in a sibling tempdir and renames it into
+// <DestRoot>/<slug>. The slug on
 // disk is the frontmatter `name`, not the source-side directory name —
 // install rewrites the wrapping so the spec's "name == parent dir"
 // invariant always holds for the loaded skill regardless of how the
 // source was laid out.
 //
-// Provenance/lockfile + update detection is Phase 2; this file
-// deliberately stops at "bytes are on disk and parseable."
-
 import (
 	"archive/zip"
 	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -36,6 +31,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/yottadynamics/yottacode/internal/config"
 )
 
 // SourceType classifies an install source. Surfaced in InstallResult
@@ -61,9 +58,19 @@ type InstallOptions struct {
 	// "Refuse overwrite unless --force".
 	Force bool
 
-	// DestRoot is the parent dir installs go into. Defaults to
-	// UserSkillsDir() when empty. Tests inject a tempdir.
+	// DestRoot is the parent dir installs go into. When empty it is
+	// derived from Scope: UserSkillsDir() by default, or
+	// ProjectSkillsDir(Cwd) for ScopeProject. Tests inject a tempdir.
 	DestRoot string
+
+	// Scope selects the install target when DestRoot is empty: ScopeUser
+	// (default, ~/.yottacode/skills) or ScopeProject (<Cwd>/.yottacode/skills,
+	// committable and shared with the team). Any other value is rejected.
+	Scope Scope
+
+	// Cwd is the project root for ScopeProject installs. Required when
+	// DestRoot is empty; if both are supplied, they must agree.
+	Cwd string
 
 	// HTTPClient overrides the default client. Tests inject an
 	// httptest server's client; production callers pass nil.
@@ -74,17 +81,41 @@ type InstallOptions struct {
 // surface (CLI / TUI) can render "installed remote-ops (github) at
 // /home/.../skills/remote-ops" without re-parsing the SKILL.md.
 //
-// Warnings carries non-fatal post-install issues (lockfile save
-// failure is the main one in Phase 2) so the caller can surface them
-// to the user without failing the whole install — the bytes are on
-// disk and the skill works regardless.
+// Warnings carries non-fatal cleanup issues after a committed install.
 type InstallResult struct {
 	Skill      Skill
 	Dir        string
 	SourceType SourceType
 	Lock       LockEntry
 	Warnings   []string
+	// Scripts lists the executable payload shipped under scripts/
+	// (slash-separated, relative to Dir). Surfaced so callers can tell the
+	// user what an external skill can run before they enable it.
+	Scripts []string
+
+	verifiedHash string // strict digest verified on the destination-side copy
 }
+
+// resolveScopeRoot maps a Scope (+ Cwd for project scope) to the directory
+// installs, uninstalls, checks, and updates operate on. The zero Scope means
+// user scope.
+func resolveScopeRoot(scope Scope, cwd string) (string, error) {
+	switch scope {
+	case "", ScopeUser:
+		return UserSkillsDir()
+	case ScopeProject:
+		if strings.TrimSpace(cwd) == "" {
+			return "", errors.New("project scope requires a working directory")
+		}
+		return ProjectSkillsDir(cwd), nil
+	default:
+		return "", fmt.Errorf("cannot manage %s-scope skills (only user and project)", scope)
+	}
+}
+
+// ScopeRoot is the exported form of resolveScopeRoot for callers (CLI/TUI)
+// that pass the resulting directory as DestRoot to Check/Update.
+func ScopeRoot(scope Scope, cwd string) (string, error) { return resolveScopeRoot(scope, cwd) }
 
 // AlreadyInstalledError reports that an install target already exists. CLI callers
 // surface this as a hard error, while interactive Catalog installs can treat it
@@ -107,51 +138,226 @@ func IsAlreadyInstalled(err error) (*AlreadyInstalledError, bool) {
 	return nil, false
 }
 
-// Install resolves Source, validates its SKILL.md via ParseSkillFile,
-// stages a copy in a tempdir, then atomic-renames into
-// <DestRoot>/<slug>. Refuses to overwrite an existing slug unless
-// Force is set.
+// Install resolves Source, validates its SKILL.md and publishes it at
+// <DestRoot>/<slug>. Refuses to overwrite an existing slug unless Force is set.
 func Install(opts InstallOptions) (InstallResult, error) {
-	if strings.TrimSpace(opts.Source) == "" {
-		return InstallResult{}, errors.New("source is required")
-	}
-	installSource := opts.Source
-	lockSource := opts.Source
-	official := false
-	if expanded, ok, err := NormalizeOfficialSource(opts.Source); err != nil {
-		return InstallResult{}, err
-	} else if ok {
-		installSource = expanded
-		lockSource = opts.Source
-		official = true
-	}
-	destRoot := opts.DestRoot
-	if destRoot == "" {
-		d, err := UserSkillsDir()
+	if opts.DestRoot == "" || (opts.Scope == ScopeProject && opts.Cwd != "") {
+		d, err := resolveScopeRoot(opts.Scope, opts.Cwd)
 		if err != nil {
 			return InstallResult{}, err
 		}
-		destRoot = d
+		if opts.DestRoot != "" {
+			want, wantErr := filepath.Abs(d)
+			got, gotErr := filepath.Abs(opts.DestRoot)
+			if wantErr != nil || gotErr != nil || want != got {
+				return InstallResult{}, errors.New("project skill destination does not match its working directory")
+			}
+		}
+		opts.DestRoot = d
 	}
-	if err := os.MkdirAll(destRoot, 0o700); err != nil {
-		return InstallResult{}, fmt.Errorf("create %s: %w", destRoot, err)
+	opts.Scope = installScope(opts.Scope, opts.DestRoot)
+	if opts.Scope == ScopeProject {
+		if err := validateProjectSource(opts.Source); err != nil {
+			return InstallResult{}, err
+		}
 	}
+	root, project, err := openSkillsRoot(opts.DestRoot, opts.Scope, false)
+	if err == nil {
+		defer root.Close()
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return InstallResult{}, err
+	}
+	if root != nil {
+		// Fail before fetching from an invalid destination, but don't retain
+		// this snapshot (or the lock) across the fetch.
+		lock, err := lockSkillsRoot(root)
+		if err != nil {
+			return InstallResult{}, err
+		}
+		_, err = loadLockfile(root)
+		lock.Close()
+		if err != nil {
+			return InstallResult{}, err
+		}
+	}
+	src, err := resolveInstallSource(opts.Source, "")
+	if err != nil {
+		return InstallResult{}, err
+	}
+	if err := src.pinLocal(project, opts.DestRoot); err != nil {
+		return InstallResult{}, err
+	}
+	staged, err := prepareInstall(opts, "", src)
+	if err != nil {
+		return InstallResult{}, err
+	}
+	defer os.RemoveAll(staged.dir)
+	hashes, err := fingerprintDir(staged.dir)
+	if err != nil {
+		return InstallResult{}, err
+	}
+	// Open the destination for creation only after the source was validated.
+	if root == nil {
+		createAt := opts.DestRoot
+		if project != "" {
+			createAt = ProjectSkillsDir(project)
+		}
+		root, project, err = openSkillsRoot(createAt, opts.Scope, true)
+		if err != nil {
+			return InstallResult{}, err
+		}
+		defer root.Close()
+	}
+	lock, err := lockSkillsRoot(root)
+	if err != nil {
+		return InstallResult{}, err
+	}
+	defer lock.Close()
+	if err := checkSkillsRoot(root, opts.DestRoot, opts.Scope, project); err != nil {
+		return InstallResult{}, err
+	}
+	lf, err := loadLockfile(root)
+	if err != nil {
+		return InstallResult{}, err
+	}
+	var approve func() error
+	if project != "" {
+		a := sourceApproval{Project: project, Name: staged.skill.Name, Type: src.typ, Source: src.locator, Target: src.target}
+		approve = a.save
+	}
+	return publishInstall(root, opts, lf, staged, src, hashes, func() error { return checkSkillsRoot(root, opts.DestRoot, opts.Scope, project) }, approve)
+}
+
+// publishInstall never fetches. The caller holds the root lock and supplies
+// a freshly loaded lockfile. beforeSwap is an optional last check after the
+// local staging copy; approve is only used by explicit project installs.
+func publishInstall(root *os.Root, opts InstallOptions, lf *Lockfile, staged stagedInstall, src installSource, expected bundleHashes, beforeSwap, approve func() error) (InstallResult, error) {
+	sk := staged.skill
+	destDir := filepath.Join(opts.DestRoot, sk.Name)
+	info, err := root.Lstat(sk.Name)
+	exists := err == nil
+	if exists {
+		if !info.IsDir() {
+			return InstallResult{}, fmt.Errorf("install target %q is not a real directory", destDir)
+		}
+		if !opts.Force {
+			return InstallResult{}, &AlreadyInstalledError{Name: sk.Name, Dir: destDir}
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return InstallResult{}, err
+	}
+	temp, err := newRootDir(root, ".staging-")
+	if err != nil {
+		return InstallResult{}, err
+	}
+	defer root.RemoveAll(temp)
+	from, err := openSkillDir(staged.dir)
+	if err != nil {
+		return InstallResult{}, err
+	}
+	defer from.Close()
+	into, err := childDir(root, temp, false)
+	if err != nil {
+		return InstallResult{}, err
+	}
+	defer into.Close()
+	if err := copyTree(from, into, false); err != nil {
+		return InstallResult{}, fmt.Errorf("stage verified skill: %w", err)
+	}
+	if beforeSwap != nil {
+		if err := beforeSwap(); err != nil {
+			return InstallResult{}, err
+		}
+	}
+	actual, err := fingerprintBundle(into)
+	if err != nil {
+		return InstallResult{}, fmt.Errorf("verify destination staging copy: %w", err)
+	}
+	if actual != expected {
+		return InstallResult{}, errors.New("destination staging copy does not match the verified skill; retry")
+	}
+	// The pathname to be renamed must still refer to the verified copy.
+	verified, err := into.Stat(".")
+	if err != nil {
+		return InstallResult{}, err
+	}
+	staging, err := root.Lstat(temp)
+	if err != nil || !os.SameFile(verified, staging) {
+		return InstallResult{}, errors.New("destination staging directory changed; retry")
+	}
+
+	current, err := root.Lstat(sk.Name)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return InstallResult{}, err
+	}
+	if exists != (err == nil) || (exists && !os.SameFile(info, current)) {
+		return InstallResult{}, fmt.Errorf("install target %q changed during staging; retry", destDir)
+	}
+	sk.Source, sk.Dir, sk.SourcePath = opts.Scope, destDir, filepath.Join(destDir, "SKILL.md")
+	entry := LockEntry{Name: sk.Name, SourceType: src.typ, Source: src.locator, Hash: actual.lockHash(opts.Scope), InstalledAt: time.Now().UTC(), Trust: TrustUnverified}
+	lf.Set(entry)
+	warning, err := commitBundle(root, sk.Name, temp, exists, func() error { return lf.save(root) }, approve)
+	if err != nil {
+		return InstallResult{}, fmt.Errorf("install %s: %w", destDir, err)
+	}
+	res := InstallResult{Skill: sk, Dir: destDir, SourceType: src.typ, Lock: entry, verifiedHash: actual.strict, Scripts: ListScripts(staged.dir)}
+	if warning != "" {
+		res.Warnings = append(res.Warnings, warning)
+	}
+	return res, nil
+}
+
+// installScope also recognizes project roots passed as DestRoot by Check
+// and Update, which receive a resolved path rather than the scope flag.
+func installScope(scope Scope, destRoot string) Scope {
+	if scope != "" && scope != ScopeUser {
+		return scope
+	}
+	root, err := filepath.Abs(destRoot)
+	if err == nil && filepath.Base(root) == "skills" && filepath.Base(filepath.Dir(root)) == ".yottacode" {
+		userRoot, userErr := UserSkillsDir()
+		userRoot, absErr := filepath.Abs(userRoot)
+		if userErr != nil || absErr != nil || root != userRoot {
+			return ScopeProject
+		}
+	}
+	return ScopeUser
+}
+
+// validateProjectSource rejects URL components that can carry credentials.
+// Don't try to identify secret query parameter names: signed links can use
+// arbitrary parameters. Never include the original URL or a parser error.
+func validateProjectSource(source string) error {
+	src := strings.TrimSpace(source)
+	lower := strings.ToLower(src)
+	if !strings.HasPrefix(lower, "http:") && !strings.HasPrefix(lower, "https:") {
+		return nil
+	}
+	u, err := url.Parse(src)
+	if err != nil || u.Hostname() == "" {
+		return errors.New("invalid project skill source URL")
+	}
+	if u.User != nil || u.RawQuery != "" || u.ForceQuery || strings.Contains(src, "#") {
+		return errors.New("project skill source URLs must not contain user info, a query, or a fragment; the lockfile is shared")
+	}
+	return nil
+}
+
+type stagedInstall struct {
+	dir   string
+	skill Skill
+}
+
+// prepareInstall fetches one copy into private scratch space and checks the
+// scratch bytes for hashing and eventual publication (or preview).
+func prepareInstall(opts InstallOptions, expectedName string, src installSource) (stagedInstall, error) {
 	client := opts.HTTPClient
 	if client == nil {
 		client = &http.Client{Timeout: 30 * time.Second}
 	}
-	typ := classifySource(installSource)
-	if typ == "" {
-		return InstallResult{}, fmt.Errorf("unrecognized source %q (want official/<name>, skills.sh URL, GitHub URL/shorthand, a local path, or https://.../SKILL.md)", opts.Source)
-	}
-	lockType := typ
-	if official {
-		lockType = SourceOfficial
-	}
-
-	tempDir, err := os.MkdirTemp(destRoot, ".staging-")
+	tempDir, err := os.MkdirTemp("", "yottacode-skill-")
 	if err != nil {
-		return InstallResult{}, fmt.Errorf("create staging dir: %w", err)
+		return stagedInstall{}, fmt.Errorf("create scratch dir: %w", err)
 	}
 	cleanup := true
 	defer func() {
@@ -161,76 +367,36 @@ func Install(opts InstallOptions) (InstallResult, error) {
 	}()
 
 	var sk Skill
-	switch typ {
-	case SourceLocal:
-		sk, err = stageLocal(installSource, tempDir)
-	case SourceURL:
-		sk, err = stageURL(installSource, tempDir, client)
-	case SourceGitHub:
-		if official {
-			sk, err = stageOfficialZip(opts.Source, tempDir, client)
-		} else {
-			sk, err = stageGitHubArchiveSource(installSource, tempDir, client)
+	if opts.Scope == ScopeProject && src.typ != SourceLocal {
+		if err := validateProjectSource(src.target); err != nil {
+			return stagedInstall{}, err
 		}
+	}
+	switch src.typ {
+	case SourceLocal:
+		sk, err = stageLocal(src.target, tempDir)
+	case SourceURL:
+		sk, err = stageURL(src.target, tempDir, client)
+	case SourceGitHub, SourceOfficial:
+		sk, err = stageGitHubArchive(src.archive, src.target, tempDir, client)
 	}
 	if err != nil {
-		return InstallResult{}, err
+		return stagedInstall{}, err
 	}
-
-	destDir := filepath.Join(destRoot, sk.Name)
-	if _, statErr := os.Stat(destDir); statErr == nil {
-		if !opts.Force {
-			return InstallResult{}, &AlreadyInstalledError{Name: sk.Name, Dir: destDir}
-		}
-		if err := os.RemoveAll(destDir); err != nil {
-			return InstallResult{}, fmt.Errorf("remove existing %s: %w", destDir, err)
-		}
-	} else if !errors.Is(statErr, os.ErrNotExist) {
-		return InstallResult{}, statErr
+	if expectedName != "" && sk.Name != expectedName {
+		return stagedInstall{}, fmt.Errorf("fetched skill name %q does not match tracked name %q", sk.Name, expectedName)
 	}
-
-	if err := os.Rename(tempDir, destDir); err != nil {
-		return InstallResult{}, fmt.Errorf("install %s: %w", destDir, err)
+	if opts.Scope == ScopeProject && (src.typ == SourceURL || src.typ == SourceGitHub) {
+		prefs, err := config.LoadSkillPreferences()
+		if err != nil {
+			return stagedInstall{}, errors.New("cannot verify [skills] default_on; check your config before installing an external project skill")
+		}
+		if slices.Contains(prefs.DefaultOn, sk.Name) {
+			return stagedInstall{}, fmt.Errorf("external project skill %q would inherit [skills] default_on; disable the name before installing", sk.Name)
+		}
 	}
 	cleanup = false
-
-	sk.Source = ScopeUser
-	sk.Dir = destDir
-	sk.SourcePath = filepath.Join(destDir, "SKILL.md")
-
-	// Phase 2 provenance: record where this came from + the content
-	// hash so `skills check` / `skills update` can detect drift and
-	// re-fetch later. Failures are non-fatal — the install itself
-	// succeeded; the user loses update-tracking but the skill works.
-	entry := LockEntry{
-		Name:        sk.Name,
-		SourceType:  lockType,
-		Source:      lockSource,
-		InstalledAt: time.Now().UTC(),
-		Trust:       TrustUnverified,
-	}
-	var warnings []string
-	if hash, err := HashInstalledDir(destDir); err != nil {
-		warnings = append(warnings, "hash installed dir: "+err.Error())
-	} else {
-		entry.Hash = hash
-	}
-	lf, err := LoadLockfile(destRoot)
-	if err != nil {
-		warnings = append(warnings, "load lockfile: "+err.Error())
-	} else {
-		lf.Set(entry)
-		if err := lf.Save(destRoot); err != nil {
-			warnings = append(warnings, "save lockfile: "+err.Error())
-		}
-	}
-	return InstallResult{
-		Skill:      sk,
-		Dir:        destDir,
-		SourceType: lockType,
-		Lock:       entry,
-		Warnings:   warnings,
-	}, nil
+	return stagedInstall{dir: tempDir, skill: sk}, nil
 }
 
 // Uninstall removes a user-scope skill by name. Returns the path
@@ -239,37 +405,77 @@ func Install(opts InstallOptions) (InstallResult, error) {
 // git/rm directly; a built-in is embedded in the binary and can't be
 // removed at runtime.
 func Uninstall(name string) (string, error) {
+	return UninstallScoped(name, ScopeUser, "")
+}
+
+// UninstallScoped removes a skill from the user or project skills dir. Project
+// removal is explicit opt-in (callers pass ScopeProject + cwd) because those
+// files are usually committed; the default Uninstall never touches them.
+func UninstallScoped(name string, scope Scope, cwd string) (string, error) {
 	if name == "" {
 		return "", errors.New("name is required")
 	}
-	if !skillNamePattern.MatchString(name) {
+	if !validSkillName(name) {
 		return "", fmt.Errorf("invalid name %q", name)
 	}
-	dir, err := UserSkillsDir()
+	dir, err := resolveScopeRoot(scope, cwd)
 	if err != nil {
 		return "", err
+	}
+	label := string(scope)
+	if label == "" {
+		label = string(ScopeUser)
 	}
 	target := filepath.Join(dir, name)
-	info, err := os.Stat(target)
+	missing := func() error { return fmt.Errorf("no %s skill named %q at %s", label, name, target) }
+	root, project, err := openSkillsRoot(dir, scope, false)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", missing()
+	}
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return "", fmt.Errorf("no user skill named %q at %s", name, target)
+		return "", err
+	}
+	defer root.Close()
+	lock, err := lockSkillsRoot(root)
+	if err != nil {
+		return "", err
+	}
+	defer lock.Close()
+	if err := checkSkillsRoot(root, dir, scope, project); err != nil {
+		return "", err
+	}
+	child, err := childDir(root, name, false)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", missing()
+	}
+	if err != nil {
+		return "", err
+	}
+	child.Close()
+	// Revoke first and fail closed: a later lockfile failure restores the
+	// bundle, but does not automatically grant project source consent again.
+	if project != "" {
+		if err := revokeApproval(project, name); err != nil {
+			return "", fmt.Errorf("revoke project source approval: %w", err)
 		}
-		return "", err
 	}
-	if !info.IsDir() {
-		return "", fmt.Errorf("%s is not a directory", target)
+	// Removing the skill does not require trusting its lockfile. If the
+	// lockfile can be read, remove only this row and roll back on save error.
+	lf, loadErr := loadLockfile(root)
+	warning, err := commitBundle(root, name, "", true, func() error {
+		if loadErr == nil {
+			if _, tracked := lf.Get(name); tracked {
+				lf.Remove(name)
+				return lf.save(root)
+			}
+		}
+		return nil
+	}, nil)
+	if err != nil {
+		return "", fmt.Errorf("uninstall %s: %w", target, err)
 	}
-	if err := os.RemoveAll(target); err != nil {
-		return "", err
-	}
-	// Drop the lockfile entry too. Best-effort: a missing lockfile or
-	// save failure shouldn't undo the uninstall — the dir is already
-	// gone. `skills check` will surface the orphan entry on the next
-	// run if it sticks around.
-	if lf, err := LoadLockfile(dir); err == nil {
-		lf.Remove(name)
-		_ = lf.Save(dir)
+	if warning != "" {
+		return target, errors.New(warning)
 	}
 	return target, nil
 }
@@ -289,11 +495,11 @@ func classifySource(src string) SourceType {
 		}
 		return SourceURL
 	}
-	if strings.HasPrefix(src, "/") || strings.HasPrefix(src, "./") ||
+	if filepath.IsAbs(src) || strings.HasPrefix(src, "./") ||
 		strings.HasPrefix(src, "../") || src == "." || src == ".." {
 		return SourceLocal
 	}
-	if _, err := os.Stat(src); err == nil {
+	if _, err := os.Lstat(src); err == nil {
 		return SourceLocal
 	}
 	if ghShorthandRE.MatchString(src) {
@@ -311,26 +517,30 @@ var ghShorthandRE = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(/.+)?$`
 // local path into tempDir. Accepts either a directory or a direct
 // `.../SKILL.md` file pointer for ergonomic CLI use.
 func stageLocal(src, tempDir string) (Skill, error) {
-	abs, err := filepath.Abs(src)
-	if err != nil {
-		return Skill{}, err
+	if !filepath.IsAbs(src) {
+		return Skill{}, errors.New("local skill source must resolve to an absolute path")
 	}
-	info, err := os.Stat(abs)
+	parent, err := openAbsoluteDir(filepath.Dir(src))
 	if err != nil {
 		return Skill{}, fmt.Errorf("read source: %w", err)
 	}
-	var srcDir, srcFile string
-	if info.IsDir() {
-		srcDir = abs
-		srcFile = filepath.Join(abs, "SKILL.md")
-	} else {
-		if filepath.Base(abs) != "SKILL.md" {
-			return Skill{}, fmt.Errorf("file source must be a SKILL.md, got %s", filepath.Base(abs))
-		}
-		srcDir = filepath.Dir(abs)
-		srcFile = abs
+	defer parent.Close()
+	name := filepath.Base(src)
+	info, err := parent.Lstat(name)
+	if err != nil {
+		return Skill{}, fmt.Errorf("read source: %w", err)
 	}
-	data, err := os.ReadFile(srcFile)
+	from := parent
+	if info.IsDir() {
+		from, err = childDir(parent, name, false)
+		if err != nil {
+			return Skill{}, err
+		}
+		defer from.Close()
+	} else if name != "SKILL.md" {
+		return Skill{}, fmt.Errorf("file source must be a SKILL.md, got %s", name)
+	}
+	data, err := readRegular(from, "SKILL.md")
 	if err != nil {
 		return Skill{}, fmt.Errorf("read SKILL.md: %w", err)
 	}
@@ -341,10 +551,15 @@ func stageLocal(src, tempDir string) (Skill, error) {
 	if err != nil {
 		return Skill{}, fmt.Errorf("parse SKILL.md: %w", err)
 	}
-	if err := writeFile(filepath.Join(tempDir, "SKILL.md"), data, 0o600); err != nil {
+	into, err := openSkillDir(tempDir)
+	if err != nil {
 		return Skill{}, err
 	}
-	if err := copyResourceDirs(srcDir, tempDir); err != nil {
+	defer into.Close()
+	if err := writeNewFile(into, "SKILL.md", data, 0o600); err != nil {
+		return Skill{}, err
+	}
+	if err := copyResourceDirs(from, into); err != nil {
 		return Skill{}, err
 	}
 	return sk, nil
@@ -541,45 +756,25 @@ func stageURL(src, tempDir string, client *http.Client) (Skill, error) {
 	if err != nil {
 		return Skill{}, fmt.Errorf("parse SKILL.md: %w", err)
 	}
-	if err := writeFile(filepath.Join(tempDir, "SKILL.md"), data, 0o600); err != nil {
+	root, err := openSkillDir(tempDir)
+	if err != nil {
+		return Skill{}, err
+	}
+	defer root.Close()
+	if err := writeNewFile(root, "SKILL.md", data, 0o600); err != nil {
 		return Skill{}, err
 	}
 	return sk, nil
 }
 
-// stageOfficialZip installs official skills through the generic GitHub archive
-// path while preserving the public official/<slug> source contract.
-func stageOfficialZip(src, tempDir string, client *http.Client) (Skill, error) {
-	slug := strings.TrimPrefix(strings.TrimSpace(src), OfficialPrefix)
-	if !skillNamePattern.MatchString(slug) {
-		return Skill{}, fmt.Errorf("invalid official skill %q", slug)
-	}
-	return stageGitHubArchive(githubArchiveSource{Owner: OfficialSkillsOwner, Repo: OfficialSkillsRepo, RefKind: "heads", Ref: "main", Subpath: "skills/" + slug}, tempDir, client)
-}
-
-func stageGitHubArchiveSource(src, tempDir string, client *http.Client) (Skill, error) {
-	parsed, err := parseGitHubArchiveSource(src)
-	if err != nil {
-		return Skill{}, err
-	}
-	return stageGitHubArchive(parsed, tempDir, client)
-}
-
 // stageGitHubArchive downloads a GitHub repository archive and extracts exactly
 // one skill directory from it. This supports skills.sh and Vercel-style repos
 // without using GitHub's rate-limited Contents API.
-func stageGitHubArchive(src githubArchiveSource, tempDir string, client *http.Client) (Skill, error) {
-	if src.RefKind == "" {
-		src.RefKind = "heads"
-	}
-	if src.Ref == "" {
-		src.Ref = "main"
-	}
+func stageGitHubArchive(src githubArchiveSource, zipURL, tempDir string, client *http.Client) (Skill, error) {
 	subpath := cleanSkillSubpath(src.Subpath)
 	if subpath == "" {
 		return Skill{}, fmt.Errorf("github source must include a skill path")
 	}
-	zipURL := githubCodeloadURL(src.Owner, src.Repo, src.RefKind, src.Ref)
 	body, err := httpGet(client, zipURL, "application/zip")
 	if err != nil {
 		return Skill{}, err
@@ -588,52 +783,72 @@ func stageGitHubArchive(src githubArchiveSource, tempDir string, client *http.Cl
 	if err != nil {
 		return Skill{}, fmt.Errorf("read GitHub archive: %w", err)
 	}
-	prefix := "/" + strings.Trim(subpath, "/") + "/"
+	root, err := openSkillDir(tempDir)
+	if err != nil {
+		return Skill{}, err
+	}
+	defer root.Close()
+	prefix := strings.Trim(subpath, "/") + "/"
 	found := false
 	for _, f := range zr.File {
-		idx := strings.Index(f.Name, prefix)
-		if idx < 0 {
+		// Codeload wraps the repository in one top-level directory.
+		_, inner, ok := strings.Cut(f.Name, "/")
+		if !ok {
 			continue
 		}
-		rel := f.Name[idx+len(prefix):]
-		if rel == "" || strings.Contains(rel, "..") || filepath.IsAbs(rel) {
+		rel, ok := strings.CutPrefix(inner, prefix)
+		if !ok || rel == "" {
 			continue
 		}
-		top := strings.Split(filepath.ToSlash(rel), "/")[0]
+		if strings.Contains(rel, "\\") || !filepath.IsLocal(filepath.FromSlash(rel)) || !validArchivePath(rel) {
+			return Skill{}, fmt.Errorf("invalid skill archive entry %q", rel)
+		}
+		top, _, _ := strings.Cut(rel, "/")
 		if rel != "SKILL.md" && !isResourceDir(top) {
 			continue
 		}
 		found = true
-		if f.FileInfo().IsDir() {
-			if err := os.MkdirAll(filepath.Join(tempDir, rel), 0o700); err != nil {
+		if f.Mode().Type() == os.ModeDir {
+			dir, err := descend(root, filepath.FromSlash(strings.TrimSuffix(rel, "/")), true)
+			if err != nil {
 				return Skill{}, err
 			}
+			dir.Close()
 			continue
+		}
+		if !f.Mode().IsRegular() {
+			return Skill{}, fmt.Errorf("archive entry %q is not a regular file", rel)
 		}
 		rc, err := f.Open()
 		if err != nil {
 			return Skill{}, err
 		}
-		data, readErr := io.ReadAll(io.LimitReader(rc, 5*1024*1024))
-		closeErr := rc.Close()
-		if readErr != nil {
-			return Skill{}, readErr
+		data, readErr := io.ReadAll(io.LimitReader(rc, maxSkillDownload+1))
+		if err := errors.Join(readErr, rc.Close()); err != nil {
+			return Skill{}, err
 		}
-		if closeErr != nil {
-			return Skill{}, closeErr
+		if len(data) > maxSkillDownload {
+			return Skill{}, fmt.Errorf("archive entry %q exceeds size limit", rel)
 		}
 		mode := os.FileMode(0o600)
 		if isUnderScripts(rel) {
 			mode = 0o755
 		}
-		if err := writeFile(filepath.Join(tempDir, rel), data, mode); err != nil {
+		local := filepath.FromSlash(rel)
+		dir, err := descend(root, filepath.Dir(local), true)
+		if err != nil {
+			return Skill{}, err
+		}
+		err = writeNewFile(dir, filepath.Base(local), data, mode)
+		dir.Close()
+		if err != nil {
 			return Skill{}, err
 		}
 	}
 	if !found {
 		return Skill{}, fmt.Errorf("skill path %q not found in %s/%s archive", subpath, src.Owner, src.Repo)
 	}
-	skillBody, err := os.ReadFile(filepath.Join(tempDir, "SKILL.md"))
+	skillBody, err := readRegular(root, "SKILL.md")
 	if err != nil {
 		return Skill{}, fmt.Errorf("skill path %q has no SKILL.md: %w", subpath, err)
 	}
@@ -652,133 +867,88 @@ func githubCodeloadURL(owner, repo, refKind, ref string) string {
 	return base + "/" + owner + "/" + repo + "/zip/refs/" + refKind + "/" + ref
 }
 
-// stageGitHub walks owner/repo[/path] via the GitHub Contents API and
-// downloads SKILL.md plus the spec's three optional resource dirs. It remains as
-// a legacy helper for tests/future fallbacks; user-facing GitHub installs prefer
-// archive extraction to avoid REST API rate limits.
-func stageGitHub(src, tempDir string, client *http.Client) (Skill, error) {
-	parts := strings.SplitN(src, "/", 3)
-	if len(parts) < 2 {
-		return Skill{}, fmt.Errorf("github shorthand needs owner/repo[/path]")
-	}
-	owner, repo := parts[0], parts[1]
-	subpath := ""
-	if len(parts) == 3 {
-		subpath = strings.Trim(parts[2], "/")
-		subpath = strings.TrimSuffix(subpath, "/SKILL.md")
-		if subpath == "SKILL.md" {
-			subpath = ""
-		}
-	}
-	apiBase := githubAPIBase()
-	listURL := apiBase + "/repos/" + owner + "/" + repo + "/contents"
-	if subpath != "" {
-		listURL += "/" + subpath
-	}
-	items, err := ghList(client, listURL)
-	if err != nil {
-		return Skill{}, err
-	}
-	var skillMd *ghContent
-	var resourceDirs []ghContent
-	for i := range items {
-		switch {
-		case items[i].Type == "file" && items[i].Name == "SKILL.md":
-			skillMd = &items[i]
-		case items[i].Type == "dir" && isResourceDir(items[i].Name):
-			resourceDirs = append(resourceDirs, items[i])
-		}
-	}
-	if skillMd == nil {
-		loc := "/"
-		if subpath != "" {
-			loc = "/" + subpath
-		}
-		return Skill{}, fmt.Errorf("no SKILL.md found at github://%s/%s%s", owner, repo, loc)
-	}
-	if skillMd.DownloadURL == "" {
-		return Skill{}, fmt.Errorf("github API returned no download_url for %s", skillMd.Path)
-	}
-	body, err := httpGet(client, skillMd.DownloadURL, "application/octet-stream")
-	if err != nil {
-		return Skill{}, err
-	}
-	sk, err := ParseSkillFile(body, "")
-	if err != nil {
-		return Skill{}, fmt.Errorf("parse SKILL.md: %w", err)
-	}
-	if err := writeFile(filepath.Join(tempDir, "SKILL.md"), body, 0o600); err != nil {
-		return Skill{}, err
-	}
-	for _, rd := range resourceDirs {
-		childURL := apiBase + "/repos/" + owner + "/" + repo + "/contents/" + rd.Path
-		if err := ghDownloadTree(client, childURL, filepath.Join(tempDir, rd.Name)); err != nil {
-			return Skill{}, err
-		}
-	}
-	return sk, nil
-}
-
 // copyResourceDirs copies the spec's three optional subdirs from
 // srcDir into destDir. Other top-level entries (README, LICENSE,
 // .git, etc.) are intentionally ignored — the installer's contract
 // is "produce a spec-shaped skill directory," not "mirror an
 // arbitrary source tree."
-func copyResourceDirs(srcDir, destDir string) error {
+func copyResourceDirs(from, into *os.Root) error {
 	for _, sub := range resourceDirs {
-		srcSub := filepath.Join(srcDir, sub)
-		info, err := os.Stat(srcSub)
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				continue
-			}
+		if _, err := from.Lstat(sub); errors.Is(err, os.ErrNotExist) {
+			continue
+		} else if err != nil {
 			return err
 		}
-		if !info.IsDir() {
-			continue
-		}
-		if err := copyTree(srcSub, filepath.Join(destDir, sub)); err != nil {
+		if err := copySubtree(from, into, sub, sub == "scripts"); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// resourceDirs is the spec's enumeration of optional per-skill
-// subdirectories. Kept as a package-level slice so the GitHub and
-// local stagers reference the same set.
+// resourceDirs enumerates the spec's optional per-skill subdirectories.
 var resourceDirs = []string{"scripts", "references", "assets"}
 
 func isResourceDir(name string) bool {
 	return slices.Contains(resourceDirs, name)
 }
 
-func copyTree(srcDir, destDir string) error {
-	return filepath.Walk(srcDir, func(p string, info os.FileInfo, err error) error {
+func copySubtree(from, into *os.Root, name string, scripts bool) error {
+	src, err := childDir(from, name, false)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	dst, err := childDir(into, name, true)
+	if err != nil {
+		return err
+	}
+	defer dst.Close()
+	return copyTree(src, dst, scripts)
+}
+
+func copyTree(from, into *os.Root, scripts bool) error {
+	entries, err := readDir(from)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() {
+			if err := copySubtree(from, into, name, scripts || name == "scripts"); err != nil {
+				return err
+			}
+			continue
+		}
+		info, err := e.Info()
 		if err != nil {
 			return err
-		}
-		rel, err := filepath.Rel(srcDir, p)
-		if err != nil {
-			return err
-		}
-		target := filepath.Join(destDir, rel)
-		if info.IsDir() {
-			return os.MkdirAll(target, 0o700)
 		}
 		mode := info.Mode().Perm()
 		if mode == 0 {
 			mode = 0o600
-			if isUnderScripts(target) {
+			if scripts {
 				mode = 0o755
 			}
 		}
-		data, err := os.ReadFile(p)
+		data, err := readRegular(from, name)
 		if err != nil {
 			return err
 		}
-		return writeFile(target, data, mode)
-	})
+		if err := writeNewFile(into, name, data, mode); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validArchivePath(rel string) bool {
+	for part := range strings.SplitSeq(strings.TrimSuffix(rel, "/"), "/") {
+		if part == "" || part == "." || part == ".." {
+			return false
+		}
+	}
+	return true
 }
 
 // isUnderScripts reports whether target lives under a `scripts/` path
@@ -792,133 +962,4 @@ func isUnderScripts(target string) bool {
 		}
 	}
 	return false
-}
-
-// writeFile is os.WriteFile with the parent directory created on
-// demand. Saves the stagers from having to MkdirAll every nested
-// target.
-func writeFile(p string, data []byte, mode os.FileMode) error {
-	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
-		return err
-	}
-	return os.WriteFile(p, data, mode)
-}
-
-// ghContent is the relevant slice of GitHub's contents-API JSON. Full
-// shape is documented at
-// https://docs.github.com/en/rest/repos/contents — we only need name,
-// path, type, and download_url.
-type ghContent struct {
-	Name        string `json:"name"`
-	Path        string `json:"path"`
-	Type        string `json:"type"`
-	DownloadURL string `json:"download_url"`
-}
-
-// ghList GETs the contents-API URL and normalizes the response. The
-// API returns an array for directories and a single object for files;
-// callers iterate uniformly over the returned slice.
-func ghList(client *http.Client, listURL string) ([]ghContent, error) {
-	body, err := httpGet(client, listURL, "application/vnd.github+json")
-	if err != nil {
-		return nil, err
-	}
-	if len(body) > 0 && body[0] == '[' {
-		var arr []ghContent
-		if err := json.Unmarshal(body, &arr); err != nil {
-			return nil, fmt.Errorf("github contents API: parse %s: %w", listURL, err)
-		}
-		return arr, nil
-	}
-	var single ghContent
-	if err := json.Unmarshal(body, &single); err != nil {
-		return nil, fmt.Errorf("github contents API: parse %s: %w", listURL, err)
-	}
-	return []ghContent{single}, nil
-}
-
-// ghDownloadTree mirrors a Contents-API directory into destDir. The
-// base of the API URL (everything up to and including `/contents`) is
-// reused to build child-directory URLs from each item.Path, so the
-// caller doesn't have to pass owner/repo through every recursion.
-func ghDownloadTree(client *http.Client, listURL, destDir string) error {
-	items, err := ghList(client, listURL)
-	if err != nil {
-		return err
-	}
-	if err := os.MkdirAll(destDir, 0o700); err != nil {
-		return err
-	}
-	contentsIdx := strings.LastIndex(listURL, "/contents")
-	if contentsIdx < 0 {
-		return fmt.Errorf("malformed contents URL %s", listURL)
-	}
-	contentsBase := listURL[:contentsIdx+len("/contents")]
-	for _, item := range items {
-		target := filepath.Join(destDir, item.Name)
-		switch item.Type {
-		case "file":
-			if item.DownloadURL == "" {
-				return fmt.Errorf("no download_url for %s", item.Path)
-			}
-			data, err := httpGet(client, item.DownloadURL, "application/octet-stream")
-			if err != nil {
-				return err
-			}
-			mode := os.FileMode(0o600)
-			if isUnderScripts(target) {
-				mode = 0o755
-			}
-			if err := writeFile(target, data, mode); err != nil {
-				return err
-			}
-		case "dir":
-			childURL := contentsBase + "/" + item.Path
-			if err := ghDownloadTree(client, childURL, target); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-// httpGet runs a GET with a sensible Accept + UA, an optional
-// GITHUB_TOKEN for authenticated rate limits, and a 5MB response cap
-// to avoid a malicious URL streaming us to OOM.
-func httpGet(client *http.Client, target, accept string) ([]byte, error) {
-	req, err := http.NewRequest(http.MethodGet, target, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Accept", accept)
-	req.Header.Set("User-Agent", "yottacode-skills")
-	if tok := strings.TrimSpace(os.Getenv("GITHUB_TOKEN")); tok != "" &&
-		strings.Contains(target, "api.github.com") {
-		req.Header.Set("Authorization", "Bearer "+tok)
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("fetch %s: %w", target, err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		msg := strings.TrimSpace(string(body))
-		if msg != "" {
-			return nil, fmt.Errorf("fetch %s: %s — %s", target, resp.Status, msg)
-		}
-		return nil, fmt.Errorf("fetch %s: %s", target, resp.Status)
-	}
-	return io.ReadAll(io.LimitReader(resp.Body, 5*1024*1024))
-}
-
-// githubAPIBase resolves the GitHub API root. Defaults to the public
-// host; tests inject a YOTTACODE_GITHUB_API_URL pointing at an
-// httptest server so the GitHub path is exercisable without a live
-// network call.
-func githubAPIBase() string {
-	if v := strings.TrimSpace(os.Getenv("YOTTACODE_GITHUB_API_URL")); v != "" {
-		return strings.TrimRight(v, "/")
-	}
-	return "https://api.github.com"
 }
