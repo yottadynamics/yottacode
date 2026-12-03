@@ -33,8 +33,13 @@ func TestInstall_WritesLockfile(t *testing.T) {
 	if entry.SourceType != SourceLocal {
 		t.Errorf("source_type = %q", entry.SourceType)
 	}
-	if entry.Source != src {
-		t.Errorf("source = %q, want %q", entry.Source, src)
+	// The lock records the physical path even when the temp root is a symlink.
+	wantSource, err := filepath.EvalSymlinks(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if entry.Source != wantSource {
+		t.Errorf("source = %q, want %q", entry.Source, wantSource)
 	}
 	if entry.Trust != TrustUnverified {
 		t.Errorf("trust = %q, want %q", entry.Trust, TrustUnverified)

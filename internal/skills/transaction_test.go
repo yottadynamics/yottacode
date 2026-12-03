@@ -369,7 +369,11 @@ func TestTransactionRejectsDestinationStagingMismatch(t *testing.T) {
 	oldLockFile := fingerprintStat(t, lockPath)
 	for _, change := range []string{"bytes", "group execute bit"} {
 		t.Run(change, func(t *testing.T) {
-			source := writeSkillSrc(t, "alpha", "replacement")
+			// stageUpdate expects the canonical source normally supplied by Install.
+			source, err := filepath.EvalSymlinks(writeSkillSrc(t, "alpha", "replacement"))
+			if err != nil {
+				t.Fatal(err)
+			}
 			fingerprintWrite(t, source, "scripts/run", "script", 0o700)
 			opts := InstallOptions{Source: source, DestRoot: dest, Scope: ScopeProject, Cwd: project, Force: true}
 			src, err := resolveInstallSource(source, SourceLocal)
