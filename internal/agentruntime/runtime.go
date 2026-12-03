@@ -687,6 +687,7 @@ func (b *Builder) Build(ctx context.Context, spec SessionSpec) (*Runtime, error)
 	mcpPolicy := mcppkg.Policy{RequireTLS: fileCfg.MCP.RequireTLS, AllowedHosts: fileCfg.MCP.AllowedHosts}
 	mcpManager := mcppkg.NewManager(mcpServers, fileCfg.MCPMaxResultBytes(), mcpPolicy)
 	if !spec.DeferMCPStart {
+		superviseMCPTools(mcpManager, reg)
 		startMCPAndRegisterTools(ctx, rt, mcpManager, reg)
 	}
 	rt.MCPManager = mcpManager
@@ -757,17 +758,40 @@ func startMCPAndRegisterTools(ctx context.Context, rt *Runtime, mcpManager *mcpp
 			rt.Warnings = append(rt.Warnings, fmt.Sprintf("mcp(%s): list tools: %v", res.Name, err))
 			continue
 		}
-		for _, td := range toolDescs {
-			reg.Register(&agent.MCPTool{
-				Server:      res.Name,
-				ToolName:    td.Name,
-				Desc:        td.Description,
-				InputSchema: td.InputSchema,
-				ReadOnly:    td.ReadOnlyHint,
-				Client:      client,
-			})
-		}
+		registerMCPServerTools(reg, res.Name, client, toolDescs)
 	}
+}
+
+// registerMCPServerTools registers one server's catalog against client.
+func registerMCPServerTools(reg *agent.Registry, server string, client mcppkg.Client, descs []mcppkg.ToolDescriptor) {
+	for _, td := range descs {
+		reg.Register(&agent.MCPTool{
+			Server:      server,
+			ToolName:    td.Name,
+			Desc:        td.Description,
+			InputSchema: td.InputSchema,
+			ReadOnly:    td.ReadOnlyHint,
+			Client:      client,
+		})
+	}
+}
+
+// superviseMCPTools keeps reg in step with a manager that registers its own
+// tools (non-TUI sessions): a changed catalog or a reconnect replaces the
+// server's tool generation, because registered tools are bound to the client
+// they were built from; giving up drops them so the model stops calling a
+// server that is gone. The TUI installs its own handler instead.
+func superviseMCPTools(mcpManager *mcppkg.Manager, reg *agent.Registry) {
+	mcpManager.SetEventHandler(func(ev mcppkg.Event) {
+		prefix := "mcp/" + ev.Server + "/"
+		switch ev.Kind {
+		case mcppkg.EventToolsChanged, mcppkg.EventReconnected:
+			reg.DeregisterPrefix(prefix)
+			registerMCPServerTools(reg, ev.Server, ev.Client, ev.Tools)
+		case mcppkg.EventReconnectGaveUp:
+			reg.DeregisterPrefix(prefix)
+		}
+	})
 }
 
 // adoptProviderProfile points opts' provider identity and connection fields at

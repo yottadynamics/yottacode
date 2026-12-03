@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
+	"strings"
 
 	"github.com/yottadynamics/yottacode/internal/adapter"
 	"github.com/yottadynamics/yottacode/internal/syncutil"
@@ -161,6 +163,25 @@ func (r *Registry) Deregister(name string) bool {
 	}
 	delete(r.tools, name)
 	return true
+}
+
+// DeregisterPrefix removes every tool whose name starts with prefix and
+// returns the removed names, sorted. The MCP supervisor uses it to replace a
+// server's whole tool generation ("mcp/<server>/") in one step, which also
+// drops tools the server stopped advertising without having to list the old
+// catalog first.
+func (r *Registry) DeregisterPrefix(prefix string) []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var removed []string
+	for name := range r.tools {
+		if strings.HasPrefix(name, prefix) {
+			delete(r.tools, name)
+			removed = append(removed, name)
+		}
+	}
+	sort.Strings(removed)
+	return removed
 }
 
 func (r *Registry) Get(name string) (Tool, bool) {

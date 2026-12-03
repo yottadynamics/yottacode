@@ -33,14 +33,15 @@ func startMCPServers(ctx context.Context, mgr *mcp.Manager) tea.Cmd {
 	}
 }
 
-// MCP-status styles. Stay narrow and reuse existing color tokens so
-// /mcp matches the visual vocabulary of /subagents and /provider.
+// MCP-status styles. Assigned in buildStyles (styles.go) so they track the
+// active theme; building them here at package init would capture the
+// pre-theme zero color and render black text.
 var (
-	styleMCPHeader = lipgloss.NewStyle().Foreground(colorAccent).Bold(true)
-	styleMCPName   = lipgloss.NewStyle().Foreground(colorContent).Bold(true)
-	styleMCPOK     = lipgloss.NewStyle().Foreground(colorSuccess)
-	styleMCPFail   = lipgloss.NewStyle().Foreground(colorError)
-	styleMCPMeta   = lipgloss.NewStyle().Foreground(colorMuted)
+	styleMCPHeader lipgloss.Style
+	styleMCPName   lipgloss.Style
+	styleMCPOK     lipgloss.Style
+	styleMCPFail   lipgloss.Style
+	styleMCPMeta   lipgloss.Style
 )
 
 // cmdMCP implements the /mcp slash command.
@@ -234,6 +235,12 @@ func mcpAdd(m Model, args []string) (Model, tea.Cmd) {
 	if err != nil {
 		m.appendLine(styleError.Render("--env: " + err.Error()))
 		return m, nil
+	}
+	if lit := mcp.LiteralCredentialHeaders(headerMap); len(lit) > 0 {
+		m.appendLine(styleMCPMeta.Render(fmt.Sprintf(
+			"warning: header %s holds a literal credential that will be saved in plaintext in config.toml. "+
+				"Prefer an environment reference, e.g. --header %s=\"Bearer $MY_TOKEN\".",
+			strings.Join(lit, ", "), lit[0])))
 	}
 
 	cfg := loadConfigForCommand(m)

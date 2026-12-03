@@ -145,6 +145,10 @@ Out of scope: MCP elicitation and sampling (see "What v1 ships") are unrelated p
 
 Every MCP tool registers as `mcp/<server>/<tool>`. So the GitHub server's `create_pull_request` becomes `mcp/github/create_pull_request` — distinct from yottacode's native `pr_create`. The namespacing also makes permission rules predictable; see below.
 
+Model providers only accept function names matching `[a-zA-Z0-9_-]` (64 characters at most), so the slashes never go on the wire. The adapter layer sends a provider-safe alias such as `mcp_github_list_issues_1a2b3c4d` (sanitized name plus a short hash of the exact name, so `mcp/a_b/c` and `mcp/a/b_c` can never collide) and translates it back before approval and dispatch. Permission rules, `/inspect`, and session history always use the exact `mcp/<server>/<tool>` name. Built-in tool names are sent unchanged.
+
+Tool discovery follows `tools/list` pagination, so servers with large catalogs are listed in full.
+
 ## Approval and permissions
 
 Default policy (`approval_mode = "ask"`): the approval modal fires on every MCP tool call regardless of server-declared annotations. Treat server-declared annotations as suggestions, not contracts — see "Global MCP policy" above for the opt-in `allow-readonly` mode.
@@ -175,6 +179,7 @@ The approval modal's "always allow" and "allow for this session" options are ava
 | `/mcp` | List configured servers — including disabled ones with a `disabled` badge — their start status, and tool count. |
 | `/mcp add <name> --command <cmd> [args...]` | Add a stdio server to `config.toml`, start it immediately, and register its tools — no restart needed. Everything after `--command` is the executable + arguments. |
 | `/mcp add <name> --transport http\|sse --url <url> [--header K=V]... [--env K=V]... [--disabled]` | Add a remote server. `--header`/`--env` are repeatable. `--disabled` adds the entry without starting it. |
+| `/mcp` → Add | Interactive form. Pick **Type** with left/right: *local (stdio)* asks for Command and Args; *remote (HTTPS)* (stored as `transport = "http"`) / *remote (SSE, legacy)* asks for URL and one optional Header (`Name=Value`, `$VAR` allowed, e.g. `Authorization=Bearer $GITHUB_TOKEN`). The global `require_tls`/`allowed_hosts` policy is enforced. For several headers, OAuth, or `--env`, use `/mcp add` with flags. A literal credential in the Header field (no `$VAR`) is flagged: the form warns that it would be saved in plaintext in `config.toml` and needs a second Enter to save; `/mcp add` prints the same warning without blocking. The form also notes when a `$VAR` in the header is unset in the current shell. |
 | `/mcp remove <name>` | Remove a server from `config.toml`. Requires a restart to take effect. |
 | `/mcp logs <name>` | Show the last ~200 lines of the server's log output (connect errors, HTTP status, stderr for stdio) — secrets redacted. Helpful when a server crashes during init or under load. |
 | `/mcp restart <name>` | Stop the named client, respawn it from the stored config, and swap the registered tools to the fresh client. The tool surface may shrink or grow if the server's catalog changed between generations. |
@@ -204,6 +209,19 @@ MCP servers can return image, audio, resource-link, or embedded-resource content
 If a server uses MCP's `structuredContent` field (typed JSON output) without populating `content`, the bridge JSON-marshals the structured payload as a fallback so it isn't lost.
 
 Full multi-modal passthrough (image / audio bytes forwarded to a vision-capable model adapter) is deferred to a follow-up wedge.
+
+## Reconnect and live tool updates
+
+yottacode watches every running server and reacts to two things without a restart:
+
+- **Tool list changes.** yottacode re-checks every running server's tool list every 5 minutes. If a server added, removed or changed tools, the new catalog replaces that server's tools in the agent's tool set and you'll see `mcp · tools updated · <server> · +2 −1, 47 tools`. Include/exclude filters and approval settings apply to the new catalog exactly as at startup. This is polling, not the protocol's `list_changed` push: subscribing to that notification makes the client open an extra stream while connecting, which some hosted servers reject (the connection then fails), so it is deliberately not used. Run `/mcp restart <server>` to pick up a change immediately.
+- **Dropped connections.** A subprocess that exits, a remote server that goes away (remote sessions are pinged every 30 seconds; two missed pings end the session), or a remote session the server expires shows `mcp · disconnected · <server> · reconnecting`. yottacode then reconnects with exponential backoff — 1s, 2s, 4s, 8s, 16s, then every 30s, up to 8 attempts (about four minutes). On success tools are re-bound to the new connection (`mcp · reconnected · <server>`). While reconnecting, `/mcp` shows the server as failed and its tools stay registered, so a call made in the gap fails with an error instead of vanishing.
+- **Giving up.** After the last attempt, `mcp · reconnect failed · <server>` is shown, the server's tools are removed (so the model stops calling a server that isn't there), and `/mcp restart <server>` brings it back once it's reachable.
+- **Failures that retrying can't fix** — a rejected credential (HTTP 401/403) or an OAuth server needing `/mcp auth` — stop immediately with the explanation instead of looping.
+
+`/mcp restart`, `/mcp disable` and `/mcp remove` are deliberate and never trigger a reconnect. A server that fails during startup is not retried automatically; fix it and `/mcp restart` it.
+
+Headless sessions (ACP, one-shot) get the same reconnect and tool refresh; only the status lines are TUI-specific.
 
 ## What yottacode does NOT track
 
@@ -251,4 +269,6 @@ On a graceful yottacode shutdown (TUI quits, Ctrl+C handled), MCP subprocesses r
 - **Server crashes during init.** Check `/mcp logs <name>` for the stderr — npm install errors, missing env vars, or bad args show up there.
 - **Tool appears in `/mcp` but the model never calls it.** The schema may be malformed; yottacode passes it through verbatim, and some models refuse tools they can't parse. Re-check the server's `tools/list` output.
 - **Stale tools after editing config.** Use `/mcp restart <name>` to reload from the originally-loaded config, or restart the yottacode session to pick up `config.toml` changes from disk.
+- **`server rejected the credential (HTTP 401/403)`.** The remote server refused the header. If the message says `$VAR is not set in yottacode's environment`, the header referenced an environment variable that was unset or empty in the shell that launched yottacode, so it was sent empty — export it and restart yottacode. Otherwise the token is wrong, expired, or lacks scope: fix it (edit `config.toml` or remove and re-add the server), then `/mcp restart <name>`. The raw handshake error is kept in `/mcp logs <name>`.
+- **`mcp · reconnect failed`.** The server stayed unreachable for the whole retry window. Check `/mcp logs <name>`, make sure the server is up, then `/mcp restart <name>`.
 - **`mcp policy: ... not allowed` at add time or connect time.** The URL failed `require_tls` (plaintext to a non-loopback host) or isn't in `allowed_hosts`. Fix the URL, switch to `https://`, or adjust the `[mcp]` policy block.

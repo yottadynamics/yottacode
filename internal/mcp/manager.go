@@ -43,6 +43,12 @@ type Manager struct {
 	// the client it spawned (so its subprocess/connection doesn't leak)
 	// and returns the winner's result. Keyed by name; missing == 0.
 	gen map[string]uint64
+
+	// Supervision state — see supervisor.go.
+	handler   func(Event)
+	reconnect reconnectPolicy
+	stopCh    chan struct{} // closed by Stop; ends reconnect loops
+	stopOnce  sync.Once
 }
 
 // StartResult is the per-server outcome of Start / Restart. Err is nil
@@ -78,6 +84,8 @@ func NewManager(servers []config.MCPServer, maxResultBytes int, policy Policy) *
 		gen:            make(map[string]uint64, len(servers)),
 		maxResultBytes: maxResultBytes,
 		policy:         policy,
+		reconnect:      defaultReconnectPolicy,
+		stopCh:         make(chan struct{}),
 	}
 	for _, s := range servers {
 		m.configs[s.Name] = s
@@ -105,14 +113,17 @@ func (m *Manager) newClient(cfg config.MCPServer) Client {
 	case "http":
 		c := NewHTTPClient(cfg.Name, cfg.URL, cfg.Headers, false, m.policy, cfg.TLSCAFile, oauthOptionsFor(cfg))
 		c.ops.maxResultBytes = m.maxResultBytes
+		c.ops.hooks = m.hooksFor(cfg.Name, c)
 		return c
 	case "sse":
 		c := NewHTTPClient(cfg.Name, cfg.URL, cfg.Headers, true, m.policy, cfg.TLSCAFile, oauthOptionsFor(cfg))
 		c.ops.maxResultBytes = m.maxResultBytes
+		c.ops.hooks = m.hooksFor(cfg.Name, c)
 		return c
 	default:
 		c := NewStdioClient(cfg.Name, cfg.Command, cfg.Args, cfg.Env)
 		c.ops.maxResultBytes = m.maxResultBytes
+		c.ops.hooks = m.hooksFor(cfg.Name, c)
 		return c
 	}
 }
@@ -170,6 +181,9 @@ func (m *Manager) Start(ctx context.Context) []StartResult {
 	for i, r := range results {
 		if m.gen[pairs[i].name] == pairs[i].gen && m.clients[pairs[i].name] == pairs[i].client {
 			m.status[r.Name] = r
+			if r.Err == nil {
+				m.watchTools(pairs[i].name, pairs[i].client)
+			}
 		}
 	}
 	m.mu.Unlock()
@@ -282,6 +296,9 @@ func (m *Manager) Add(ctx context.Context, cfg config.MCPServer) (StartResult, e
 	m.mu.Lock()
 	if m.gen[cfg.Name] == myGen && m.clients[cfg.Name] == client {
 		m.status[cfg.Name] = result
+		if result.Err == nil {
+			m.watchTools(cfg.Name, client)
+		}
 	}
 	m.mu.Unlock()
 	return result, nil
@@ -349,6 +366,9 @@ func (m *Manager) startAndPublish(ctx context.Context, name string, cfg config.M
 	}
 	m.clients[name] = fresh
 	m.status[name] = result
+	if result.Err == nil {
+		m.watchTools(name, fresh)
+	}
 	m.mu.Unlock()
 	return result, nil
 }
@@ -451,6 +471,7 @@ func (m *Manager) Enable(ctx context.Context, name string) (StartResult, error) 
 // then SIGKILL); the caller's ctx is forwarded so a cancelled
 // shutdown surfaces quickly.
 func (m *Manager) Stop(ctx context.Context) {
+	m.stopOnce.Do(func() { close(m.stopCh) })
 	m.mu.RLock()
 	clients := make([]Client, 0, len(m.order))
 	for _, name := range m.order {

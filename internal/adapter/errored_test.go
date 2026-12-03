@@ -28,7 +28,7 @@ func TestNewWithConfig_EmptyKeyAtCloudHostFailsFast(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			c := NewWithConfig(Config{BaseURL: tc.baseURL, Model: tc.model, APIKey: ""})
+			c := newAdapterClient(Config{BaseURL: tc.baseURL, Model: tc.model, APIKey: ""})
 			if _, ok := c.(*erroredAdapter); !ok {
 				t.Fatalf("expected erroredAdapter for empty key on %s; got %T", tc.name, c)
 			}

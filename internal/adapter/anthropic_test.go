@@ -17,7 +17,7 @@ import (
 // sometimes proxy api.anthropic.com behind a custom hostname.
 func TestNewWithConfig_RoutesAnthropic(t *testing.T) {
 	t.Run("by base url", func(t *testing.T) {
-		c := NewWithConfig(Config{
+		c := newAdapterClient(Config{
 			BaseURL: "https://api.anthropic.com",
 			APIKey:  "k",
 			Model:   "claude-sonnet-4-6",
@@ -27,7 +27,7 @@ func TestNewWithConfig_RoutesAnthropic(t *testing.T) {
 		}
 	})
 	t.Run("by model prefix on a custom proxy host", func(t *testing.T) {
-		c := NewWithConfig(Config{
+		c := newAdapterClient(Config{
 			BaseURL: "https://corp-gateway.example.com",
 			APIKey:  "k",
 			Model:   "claude-opus-4-7",

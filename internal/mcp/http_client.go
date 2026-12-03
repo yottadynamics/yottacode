@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"sort"
 	"time"
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
@@ -32,6 +33,13 @@ type HTTPClient struct {
 	// warnings holds header $VAR expansion warnings computed at
 	// construction time, mirroring StdioClient.Warnings' contract.
 	warnings []string
+
+	// unsetVars are header $VAR references that were unset at construction
+	// (so expanded to empty); authStatus records the last 401/403 the
+	// endpoint returned. Together they let Start explain a rejected
+	// credential instead of surfacing the SDK's bare handshake error.
+	unsetVars  []string
+	authStatus authStatusRecorder
 
 	// oauth is set when the server's config has auth = "oauth" — Start
 	// builds a sdkauth.OAuthHandler from it, wrapped in
@@ -92,6 +100,7 @@ func NewHTTPClient(name, url string, headers map[string]string, useSSE bool, pol
 		name:      name,
 		url:       url,
 		headers:   expandHeaders(headers),
+		unsetVars: unsetHeaderVars(headers),
 		useSSE:    useSSE,
 		policy:    policy,
 		tlsCAFile: tlsCAFile,
@@ -142,6 +151,23 @@ func expandHeaders(headers map[string]string) map[string]string {
 // headerExpansionWarnings mirrors envExpansionWarnings for HTTP headers:
 // one warning per $VAR reference that isn't set in yottacode's process
 // environment.
+// unsetHeaderVars lists the distinct header $VAR references that are unset
+// in the process environment, sorted for stable messages.
+func unsetHeaderVars(headers map[string]string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, v := range headers {
+		for _, name := range UnsetEnvRefs(v) {
+			if !seen[name] {
+				seen[name] = true
+				out = append(out, name)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
 func headerExpansionWarnings(name string, headers map[string]string) []string {
 	if len(headers) == 0 {
 		return nil
@@ -203,6 +229,7 @@ func (c *HTTPClient) buildTransport() (*http.Transport, error) {
 type headerTransport struct {
 	base    http.RoundTripper
 	headers map[string]string
+	rec     *authStatusRecorder // optional: notes 401/403 responses
 }
 
 func (t *headerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -216,7 +243,11 @@ func (t *headerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if base == nil {
 		base = http.DefaultTransport
 	}
-	return base.RoundTrip(req)
+	resp, err := base.RoundTrip(req)
+	if t.rec != nil {
+		t.rec.record(resp)
+	}
+	return resp, err
 }
 
 // Start dials the configured URL and performs the MCP initialize
@@ -264,12 +295,13 @@ func (c *HTTPClient) Start(ctx context.Context) error {
 		return fmt.Errorf("mcp(%s): auth=oauth is not supported over the legacy sse transport", c.name)
 	}
 
+	c.authStatus.status.Store(0)
 	connCtx, cancelConn := context.WithCancel(context.Background())
 
 	client := sdk.NewClient(&sdk.Implementation{
 		Name:    clientName,
 		Version: clientVersion(),
-	}, nil)
+	}, c.ops.clientOptions(remoteKeepAlive))
 
 	baseTransport, err := c.buildTransport()
 	if err != nil {
@@ -278,7 +310,7 @@ func (c *HTTPClient) Start(ctx context.Context) error {
 		return fmt.Errorf("mcp(%s): %w", c.name, err)
 	}
 	httpClient := &http.Client{
-		Transport:     &headerTransport{base: baseTransport, headers: c.headers},
+		Transport:     &headerTransport{base: baseTransport, headers: c.headers, rec: &c.authStatus},
 		CheckRedirect: c.policy.CheckRedirect,
 	}
 
@@ -340,6 +372,10 @@ func (c *HTTPClient) Start(ctx context.Context) error {
 	if result.err != nil {
 		cancelConn()
 		c.logf("connect: %v", result.err)
+		if rej := c.credentialRejected(result.err); rej != nil {
+			c.logf("%v", rej)
+			return rej
+		}
 		return fmt.Errorf("mcp(%s): connect: %w", c.name, result.err)
 	}
 	session := result.session
@@ -358,14 +394,27 @@ func (c *HTTPClient) Start(ctx context.Context) error {
 	_, err = c.ops.fetchTools(fetchCtx)
 	cancelFetch()
 	if err != nil {
+		c.ops.clear() // before Close, so the watcher treats it as deliberate
 		_ = session.Close()
 		cancelConn()
-		c.ops.clear()
 		c.cancelConn = nil
 		c.logf("list tools: %v", err)
+		if rej := c.credentialRejected(err); rej != nil {
+			return rej
+		}
 		return fmt.Errorf("mcp(%s): list tools: %w", c.name, err)
 	}
 	return nil
+}
+
+// credentialRejected returns an actionable error when the endpoint answered
+// 401/403 to a static-header connection, or nil to fall back to the raw
+// error. OAuth connections keep their own /mcp auth guidance.
+func (c *HTTPClient) credentialRejected(cause error) error {
+	if c.oauth != nil {
+		return nil
+	}
+	return credentialRejectedError(c.name, int(c.authStatus.status.Load()), c.unsetVars, cause)
 }
 
 // ListTools returns the cached catalog from Start. Returns an error if

@@ -181,7 +181,7 @@ func (h *nonInteractiveOAuthHandler) Authorize(_ context.Context, _ *http.Reques
 	// already been consumed for the caller's own error-detection).
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, resp.Body)
-	return fmt.Errorf("mcp(%s): not authenticated (or the stored token was rejected) — run `/mcp auth %s` to sign in", h.name, h.name)
+	return &authRequiredError{msg: fmt.Sprintf("mcp(%s): not authenticated (or the stored token was rejected) — run `/mcp auth %s` to sign in", h.name, h.name)}
 }
 
 // discoverOAuth2Config runs the same protected-resource + authorization-
