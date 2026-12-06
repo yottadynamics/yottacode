@@ -106,7 +106,7 @@ func (c *EmbedClient) Embed(ctx context.Context, text string) ([]float32, error)
 	}
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := doOllamaRequest(req)
 	if err != nil {
 		return nil, fmt.Errorf("embed: %w", err)
 	}
@@ -124,6 +124,14 @@ func (c *EmbedClient) Embed(ctx context.Context, text string) ([]float32, error)
 		return nil, fmt.Errorf("embed: empty embedding returned")
 	}
 	return result.Embedding, nil
+}
+
+// Do not forward embedding text (including a redirect that preserves POST)
+// or accept model discovery from a different endpoint.
+func doOllamaRequest(req *http.Request) (*http.Response, error) {
+	client := *http.DefaultClient
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return client.Do(req)
 }
 
 // Available reports whether the configured embedding model is
@@ -146,7 +154,7 @@ func (c *EmbedClient) Status(ctx context.Context) (reachable, installed bool) {
 	if err != nil {
 		return false, false
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := doOllamaRequest(req)
 	if err != nil {
 		return false, false
 	}

@@ -1,6 +1,6 @@
 # Installation
 
-This page covers every install path plus post-install configuration. For the fastest path (pre-built binary + setup wizard), see the [Quick start](../README.md#quick-start) on the project README.
+This page covers every install path plus post-install configuration. For the fastest path (pre-built binary + setup wizard), see the [Try it in 60 seconds](../README.md#try-it-in-60-seconds) in the project README.
 
 ## Requirements
 
@@ -14,17 +14,22 @@ This page covers every install path plus post-install configuration. For the fas
 curl -fsSL https://raw.githubusercontent.com/yottadynamics/yottacode/main/install.sh | bash
 ```
 
-The script detects your OS/arch (Linux + macOS, amd64 + arm64), resolves the latest GitHub release (or honors `VERSION=0.4.0` if set), verifies the archive against `SHA256SUMS`, and installs to `$HOME/.yottacode/bin/yottacode`. No `sudo` required. It then offers to append a `PATH` export to your shell rc file (zsh / bash / fish / sh detected from `$SHELL`), backing up the rc first.
+The script detects your OS/arch (Linux + macOS, amd64 + arm64), resolves the latest GitHub release (or honors `VERSION=0.4.0` if set), verifies the archive against `SHA256SUMS`, and installs to `$HOME/.yottacode/bin/yottacode`. No `sudo` required. If the install directory is not on `PATH`, the script attempts to add it to your shell startup file, backing up the existing file first. It prints a full-path setup command that works immediately without restarting your shell.
 
 Useful flags and env:
 
 - `VERSION=0.4.0` — pin a version instead of "latest".
 - `INSTALL_DIR=/custom/path` — override the install location.
-- `--no-modify-rc` — skip the rc-file edit (useful when you manage `PATH` yourself).
-- `--yes` / `-y` — non-interactive: assume "yes" to prompts (required in CI).
+- `--no-modify-rc` — skip the rc-file edit (pass it to the piped installer with `| bash -s -- --no-modify-rc`).
 - `NO_COLOR=1` — disable ANSI colors and animations.
 
-Re-running the installer upgrades in place: same flow, the rc edit is detected and skipped via sentinel comments.
+Re-running the installer upgrades in place. If it finds an existing installer entry in your shell startup file, it leaves the entry alone. If you changed `INSTALL_DIR`, check that the existing entry points to the new directory.
+
+If installation fails:
+
+- **Release lookup or download:** check access to GitHub and pick a tag with an archive for your platform from the [releases page](https://github.com/yottadynamics/yottacode/releases). Pipe the installer into `VERSION=0.4.0 bash`, substituting your chosen version.
+- **Checksum missing or mismatched:** retry the download or pick a release with a matching `SHA256SUMS` entry. Do not bypass verification.
+- **Install directory not writable:** pick a writable `INSTALL_DIR` and rerun; you do not need `sudo`.
 
 ## Homebrew
 
@@ -161,7 +166,38 @@ yottacode does not guess a default model or endpoint. The fastest post-install p
 yottacode setup
 ```
 
-The wizard writes `~/.yottacode/config.toml` and `~/.yottacode/.env`, probes providers where possible, and can be rerun later with `/setup` from inside the TUI. Before writing, it shows a review panel with the destination paths, active provider/model, optional router/search settings, and explicit `Write config`, `Back`, and `Abort` actions.
+On the welcome screen, press **Enter** on **> Next** to begin, or **Esc** to quit. Each provider appears on one line with a short description. The green `❯` follows the focused row. Use the arrow keys to move it and **Enter** to configure the provider. A separate `✓` means the provider is ready.
+
+The wizard opens in a centered, thin-bordered frame that grows with the terminal up to 100 columns by 34 rows. Most screens center their content as a block, with options left-aligned for easy scanning. The frame stays the same size and position between steps and adjusts only when the terminal resizes. Semantic memory search centers its explanation and left-aligns the choices within a centered group. The final Review aligns its summary and actions to the left. It uses the same default theme as the main TUI (`yottacode-dark`) or the theme saved in your config. Themes with a background paint the entire wizard screen, inside and outside the frame, without changing your terminal’s background setting. Transparent themes leave your terminal background visible. On small terminals, the wizard drops the frame when needed and scrolls to keep the selected option or input visible. Use `Page Up` and `Page Down` to read more of a long screen.
+
+The wizard writes `~/.yottacode/config.toml` and `~/.yottacode/.env` and probes providers where possible. Keyword memory search works by default without Ollama. The **Semantic memory search (optional)** step, immediately before **Review**, adds matching by meaning with a local embedding model without changing your assistant. The green `❯` marks the focused choice. **Skip for now (keyword search only)** is preselected on a fresh setup; on a rerun that preserves memory-search settings, it reads **Skip for now (keep existing settings)**.
+
+As an assistant, Ollama must report an installed chat model before setup can select it. If it cannot, check `OLLAMA_HOST` or start Ollama, pull a chat model if needed, and press **r** to refresh or **Esc** to choose another provider. A normal rerun leaves existing provider profiles you did not configure alone.
+
+For semantic search, setup offers only a verified loopback endpoint. If Ollama is remote, unverified, or unreachable, setup does not enable new embeddings. When you select an installed model (or explicitly select a download), setup shows the destination and asks before letting yottacode send prompts, memory notes, and past conversations used for automatic recall indexing. The endpoint you approve is saved with the model. Flag-driven setup never enables embeddings by detection: fresh configs use BM25, and reruns preserve retrieval settings, including on `--force` when the old config is valid. After changing embeddings with `/setup`, restart yottacode, then run `/memory reindex` for existing notes.
+
+On the final **Review** screen, **Selected Configuration** lists your assistant and memory-search choice. A fresh setup that skips semantic search shows **Keyword only (semantic search skipped)**; a rerun that preserves memory-search settings shows **Keep existing settings**. **Changes to Apply** shows the config destination and whether setup will create, merge, or back up and replace the file. It also shows where newly entered API keys will be saved, if any, without displaying the keys. The green `❯` marks the focused action, as in the main TUI pickers: **Save and finish**, **Back** (returns to the semantic memory step), or **Quit without saving**.
+
+If the installer script's binary is not on `PATH`, use the full path it printed. For the default install:
+
+```bash
+"$HOME/.yottacode/bin/yottacode" setup
+```
+
+Choose a chat or coding model as the active assistant. An embedding model is only for memory search; it cannot answer prompts.
+
+If setup or the first session fails, run `yottacode doctor` (using the full binary path if needed). Fix the reported issue—for example, start Ollama and pull your chat model, or check your hosted provider's credentials, endpoint, and model access—then rerun `setup`. See [provider configuration](providers.md) for provider-specific help.
+
+## Explore your first repository
+
+After setup, start in plan mode from a repository you want to explore. Use the same full path if `yottacode` is still off `PATH`:
+
+```bash
+cd your-repo
+yottacode --permission-mode plan
+```
+
+Try: “Summarize this repository and point me to its main entry points and tests. Do not edit files or run commands.”
 
 ## Or configure manually
 

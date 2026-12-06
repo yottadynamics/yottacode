@@ -28,8 +28,11 @@ type editorDoneMsg struct {
 	path string
 }
 
-// cmdMemory opens the memory picker overlay.
+// cmdMemory opens the memory picker overlay or starts an explicit reindex.
 func cmdMemory(m Model, args []string) (Model, tea.Cmd) {
+	if len(args) == 1 && args[0] == "reindex" {
+		return m.runMemoryReindex()
+	}
 	m.openMemoryPicker()
 	return m, nil
 }
@@ -208,7 +211,7 @@ func (m Model) runMemoryReindex() (Model, tea.Cmd) {
 	// (seconds to minutes). Do them in a tea.Cmd and render the result via
 	// memoryReindexDoneMsg.
 	m.appendLine(styleAuto.Render("[memory] reindexing embeddings…"))
-	return m, memoryReindexCmd(m.parentCtx, m.embedClient, m.fileCfg.Retrieval.EmbeddingModel, m.cwd)
+	return m, memoryReindexCmd(m.parentCtx, m.embedClient, m.fileCfg.Retrieval.EmbeddingModel, m.fileCfg.Retrieval.EmbeddingEndpoint, m.cwd)
 }
 
 // memoryReindexDoneMsg carries the result lines from an off-thread memory
@@ -221,10 +224,10 @@ type memoryReindexDoneMsg struct {
 // memoryReindexCmd runs the embedding-availability probe and the
 // per-memory embed/write loop off the Update goroutine so a slow Ollama
 // doesn't freeze the TUI.
-func memoryReindexCmd(ctx context.Context, client *memory.EmbedClient, model, cwd string) tea.Cmd {
+func memoryReindexCmd(ctx context.Context, client *memory.EmbedClient, model, endpoint, cwd string) tea.Cmd {
 	return func() tea.Msg {
 		if client == nil {
-			client = memory.NewEmbedClient("", model)
+			client = memory.NewEmbedClient(endpoint, model)
 			if !client.Available(ctx) {
 				return memoryReindexDoneMsg{isError: true, lines: []string{fmt.Sprintf(
 					"[memory] embedding model %q not available — is Ollama running with the model installed?  Try: ollama pull %s",
@@ -678,9 +681,10 @@ func (m Model) updateEmbedSetup(msg tea.KeyPressMsg) (Model, tea.Cmd) {
 			wizard.KnownEmbeddingModels[1].Name,
 		}
 		chosen := models[m.embedSetupCursor]
+		endpoint := m.fileCfg.Retrieval.EmbeddingEndpoint
 		m.embedSetupPulling = true
 		return m, func() tea.Msg {
-			err := wizard.OllamaPull(m.parentCtx, "", chosen)
+			err := wizard.OllamaPull(m.parentCtx, endpoint, chosen)
 			return embedSetupDoneMsg{model: chosen, err: err}
 		}
 	}
@@ -696,7 +700,7 @@ func (m Model) handleEmbedSetupDone(msg embedSetupDoneMsg) (Model, tea.Cmd) {
 	}
 	m.fileCfg.Retrieval.Strategy = "auto"
 	m.fileCfg.Retrieval.EmbeddingModel = msg.model
-	m.embedClient = memory.NewEmbedClient("", msg.model)
+	m.embedClient = memory.NewEmbedClient(m.fileCfg.Retrieval.EmbeddingEndpoint, msg.model)
 
 	cfgPath, _ := config.DefaultPath()
 	if cfgPath != "" {

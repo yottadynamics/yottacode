@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -45,11 +46,22 @@ func TestProbeOllamaSuccess(t *testing.T) {
 	defer srv.Close()
 
 	res := ProbeOllama(context.Background(), srv.URL)
-	if !res.Reachable {
-		t.Fatalf("expected reachable; err=%v", res.Err)
+	if !res.Reachable || !res.DetectedLocally {
+		t.Fatalf("expected local detection; got %+v", res)
 	}
 	if len(res.Models) != 2 || res.Models[0] != "llama3.1:8b" {
 		t.Errorf("unexpected models %v", res.Models)
+	}
+}
+
+func TestProbeOllamaLoopbackHost(t *testing.T) {
+	for host, want := range map[string]bool{
+		"localhost": true, "127.0.0.2": true, "::1": true, "::ffff:127.0.0.1": true,
+		"": false, "ollama.example": false, "localhost.example": false, "192.168.1.10": false,
+	} {
+		if got := isLoopbackHost(host); got != want {
+			t.Errorf("isLoopbackHost(%q) = %v, want %v", host, got, want)
+		}
 	}
 }
 
@@ -60,8 +72,8 @@ func TestProbeOllamaFailure(t *testing.T) {
 	srv.Close() // immediately closed
 	start := time.Now()
 	res := ProbeOllama(context.Background(), srv.URL)
-	if res.Reachable {
-		t.Errorf("closed server should not be reachable")
+	if res.Reachable || res.DetectedLocally {
+		t.Errorf("closed server should not be reachable or detected locally: %+v", res)
 	}
 	if elapsed := time.Since(start); elapsed > 2*time.Second {
 		t.Errorf("probe took too long: %v", elapsed)
@@ -118,7 +130,8 @@ func TestDetectEmbeddingModels(t *testing.T) {
 		{"minilm only", []string{"all-minilm:latest"}, []string{"all-minilm"}},
 		{"both prefer nomic", []string{"all-minilm", "nomic-embed-text"}, []string{"nomic-embed-text", "all-minilm"}},
 		{"empty list", nil, nil},
-		{"tag stripped", []string{"nomic-embed-text:v1.5"}, []string{"nomic-embed-text"}},
+		{"tag preserved", []string{"nomic-embed-text:v1.5"}, []string{"nomic-embed-text:v1.5"}},
+		{"qualified and newer families", []string{"nomic-embed-text:latest", "nomic-embed-text", "team/all-minilm:bf16", "bge-m3:latest", "qwen3-embedding:0.6b"}, []string{"nomic-embed-text", "team/all-minilm:bf16", "bge-m3", "qwen3-embedding:0.6b"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -162,6 +175,16 @@ func TestOllamaPull_ServerError(t *testing.T) {
 	err := OllamaPull(context.Background(), srv.URL, "nomic-embed-text")
 	if err == nil {
 		t.Fatal("expected error for 500 response")
+	}
+}
+
+func TestOllamaPull_StreamError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"status":"pulling manifest"}` + "\n" + `{"error":"model not found"}` + "\n"))
+	}))
+	defer srv.Close()
+	if err := OllamaPull(context.Background(), srv.URL, "all-minilm"); err == nil || !strings.Contains(err.Error(), "model not found") {
+		t.Fatalf("expected an error from the pull stream, got %v", err)
 	}
 }
 

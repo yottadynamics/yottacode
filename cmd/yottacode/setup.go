@@ -39,6 +39,8 @@ write ~/.yottacode/config.toml plus ~/.yottacode/.env (mode 0600).
 
 Re-running setup without --force merges into your existing config — tunables
 (context / retrieval) and unrelated providers are preserved.
+Flag-driven setup starts new configs with BM25 keyword search and keeps existing
+retrieval settings, even on a forced replacement of a valid config.
 
 Common flag-driven shapes:
 

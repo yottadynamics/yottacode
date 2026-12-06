@@ -4,7 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os/exec"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -12,12 +13,14 @@ import (
 	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 
 	copilotauth "github.com/yottadynamics/yottacode/internal/auth/copilot"
 	openaiauth "github.com/yottadynamics/yottacode/internal/auth/openai"
 	"github.com/yottadynamics/yottacode/internal/catalog"
 	"github.com/yottadynamics/yottacode/internal/config"
 	"github.com/yottadynamics/yottacode/internal/providerops"
+	"github.com/yottadynamics/yottacode/internal/tui/themes"
 )
 
 // stepID enumerates the wizard's screens. Order matters: stepBack /
@@ -31,6 +34,7 @@ const (
 	stepConfigure // loops over enabled providers
 	stepActive
 	stepRouter
+	stepMemorySearch
 	stepReview
 	stepWriting
 	// stepOpenAIAuthLogin runs the inline OAuth flow when the user
@@ -56,8 +60,9 @@ var stepLabels = map[stepID]string{
 	stepWelcome:         "Welcome",
 	stepProviders:       "Pick providers",
 	stepConfigure:       "Configure provider",
-	stepActive:          "Default model",
+	stepActive:          "Default assistant",
 	stepRouter:          "Router",
+	stepMemorySearch:    "Semantic memory search (optional)",
 	stepReview:          "Review",
 	stepWriting:         "Writing",
 	stepOpenAIAuthLogin: "Browser sign-in",
@@ -65,33 +70,26 @@ var stepLabels = map[stepID]string{
 	stepDone:            "Done",
 }
 
-// totalSteps is the count shown as "Step X of N." We hide stepWriting
-// and stepDone from the count — they're transitional. stepRouter is
-// also hidden: the multi-provider router (see internal/adapter/multi.go)
-// is a real, working feature but only fires on early-failure fallback —
-// invisible in the happy path. Exposing the picker to first-run users
-// adds friction for a feature most won't see fire. Power users still
-// configure [router] in config.toml directly; merge.go preserves an
-// existing block when the wizard skips it.
-const totalSteps = 4
-
-// stepNumber maps a step to its display index (1-based). Returns 0
-// for hidden steps so the header can suppress the line. stepRouter
-// returns 0 because the wizard flow skips it (Active → Review
-// directly); the constant + handlers remain so we can put the screen
-// back without re-plumbing.
-func stepNumber(s stepID) int {
-	switch s {
-	case stepWelcome:
-		return 1
-	case stepProviders:
-		return 2
-	case stepConfigure:
-		return 3
-	case stepActive:
-		return 4
+// Only count setup screens. The router picker is opt-in; an existing
+// router block is preserved on a normal rerun without showing the picker.
+func (m wizardModel) stepProgress() (number, total int) {
+	total = 6
+	if m.opts.EnableRouter {
+		total++
 	}
-	return 0
+	switch m.step {
+	case stepWelcome, stepProviders, stepConfigure, stepActive:
+		number = int(m.step) + 1
+	case stepRouter:
+		if m.opts.EnableRouter {
+			number = 5
+		}
+	case stepMemorySearch:
+		number = total - 1
+	case stepReview:
+		number = total
+	}
+	return number, total
 }
 
 // providerInputs holds the per-provider state collected on the
@@ -125,15 +123,20 @@ type providerInputs struct {
 	vertexFamily VertexFamily
 }
 
+func (in providerInputs) hasAssistant() bool {
+	return in.configured && strings.TrimSpace(in.chosenModel) != "" && !isEmbeddingModel(in.chosenModel)
+}
+
 // wizardModel is the Bubbletea state. Keeps every screen's data so
 // users can navigate back without losing their work.
 type wizardModel struct {
 	ctx context.Context
 
-	opts        Options
-	envSnap     EnvSnapshot
-	ollamaProbe OllamaProbeResult
-	existingCfg bool // ~/.yottacode/config.toml exists
+	opts                Options
+	envSnap             EnvSnapshot
+	ollamaProbe         OllamaProbeResult
+	existingCfg         bool // ~/.yottacode/config.toml exists
+	keepForcedRetrieval bool // existing config could be read before a forced replacement
 
 	step stepID
 
@@ -161,17 +164,21 @@ type wizardModel struct {
 	routerCursor  int // 0 = no, 1 = fallback-chain, 2 = cheap-first
 
 	// Review.
-	reviewBody   string
 	reviewCursor int
 
 	// Global.
 	width, height int
-	spin          spinner.Model
-	err           error
-	notice        string
-	finalPlan     Plan
-	outcome       WriteOutcome
-	aborted       bool
+	palette       themes.Palette
+	styles        wizardStyles
+	// A manual page offset lasts until the next step/input/navigation key.
+	pageOffset int
+	manualPage bool
+	spin       spinner.Model
+	err        error
+	notice     string
+	finalPlan  Plan
+	outcome    WriteOutcome
+	aborted    bool
 
 	// openai-auth inline OAuth state. Set in writeDoneMsg when
 	// openai-auth was picked, cleared after openAIAuthDoneMsg fires.
@@ -194,24 +201,25 @@ type wizardModel struct {
 	copilotVerifyURI string
 	copilotErr       error
 
-	// Embedding model sub-step state. Active when the user just
-	// finished configuring Ollama and the wizard asks about semantic
-	// search.
-	embedSubStep     bool
-	embedCursor      int // 0=nomic-embed-text, 1=all-minilm, 2=skip
-	embedPulling     bool
-	embedPullErr     error
-	embedChosenModel string // set on success (auto-detected or pulled)
-	installOllama    bool
-	ollamaInstall    OllamaInstallSpec
-	ollamaInstallErr error
+	// Optional search setup. A detected model is not added to the plan
+	// until the user chooses it.
+	embedCursor        int
+	embedModelPicker   bool
+	embedConfirm       bool
+	embedConsentOption int
+	savedEmbedModel    string
+	embedPulling       bool
+	embedChosenModel   string // selected or successfully pulled
+	ollamaProbing      bool
 }
 
 // runInteractive opens the Bubbletea program and translates its
 // terminal Plan into the on-disk write. The interactive path's
 // output (post-write summary) is consistent with the
 // non-interactive path so users see the same "wrote /path" lines.
-func runInteractive(ctx context.Context, opts Options) (Plan, error) {
+func runInteractive(ctx context.Context, opts Options) (Plan, WriteOutcome, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	m := newWizardModel(ctx, opts)
 	// Alt-screen mode is now set declaratively in View() (v.AltScreen
 	// = true) rather than as a NewProgram option. The post-write
@@ -220,19 +228,23 @@ func runInteractive(ctx context.Context, opts Options) (Plan, error) {
 	prog := tea.NewProgram(m)
 	final, err := prog.Run()
 	if err != nil {
-		return Plan{}, fmt.Errorf("wizard: tui: %w", err)
+		return Plan{}, WriteOutcome{}, fmt.Errorf("wizard: tui: %w", err)
 	}
 	wm, ok := final.(wizardModel)
 	if !ok {
-		return Plan{}, errors.New("wizard: unexpected model type")
+		return Plan{}, WriteOutcome{}, errors.New("wizard: unexpected model type")
 	}
 	if wm.aborted {
-		return Plan{}, errAborted
+		return Plan{}, WriteOutcome{}, errAborted
 	}
 	if wm.err != nil {
-		return Plan{}, wm.err
+		return Plan{}, WriteOutcome{}, wm.err
 	}
-	return wm.finalPlan, nil
+	// OAuth rollback can change the active selection after the write.
+	if wm.openAIAuthErr != nil && wm.finalPlan.ActiveProvider == "openai-auth" {
+		wm.finalPlan.ActiveProvider, wm.finalPlan.ActiveModel = "", ""
+	}
+	return wm.finalPlan, wm.outcome, nil
 }
 
 // errAborted is the sentinel for Ctrl+C / ESC aborts. Surfaced as a
@@ -242,15 +254,29 @@ var errAborted = errors.New("wizard aborted")
 func newWizardModel(ctx context.Context, opts Options) wizardModel {
 	envSnap := SnapshotEnv()
 	probe := ProbeOllama(ctx, "")
+	return buildWizardModel(ctx, opts, envSnap, probe, curatedAssistantModels)
+}
+
+func buildWizardModel(ctx context.Context, opts Options, envSnap EnvSnapshot, probe OllamaProbeResult, models func(string) []catalog.Model) wizardModel {
 	exists := false
 	if opts.ConfigPath != "" {
-		if cfg, err := Decode(opts.ConfigPath); err == nil && len(cfg.Providers) > 0 {
+		if _, err := os.Stat(opts.ConfigPath); err == nil {
 			exists = true
 		}
 	}
 
+	cfg := config.Default()
+	var savedConfigOK bool
+	if exists {
+		var err error
+		cfg, err = config.Load(opts.ConfigPath)
+		savedConfigOK = err == nil
+	}
+	palette := themes.MustGet(strings.TrimSpace(cfg.Theme.Name))
+	styles := newWizardStyles(palette, true)
 	sp := spinner.New()
 	sp.Spinner = spinner.Dot
+	sp.Style = styles.progress
 
 	m := wizardModel{
 		ctx:          ctx,
@@ -260,8 +286,18 @@ func newWizardModel(ctx context.Context, opts Options) wizardModel {
 		existingCfg:  exists,
 		step:         stepWelcome,
 		spin:         sp,
+		palette:      palette,
+		styles:       styles,
 		routerCursor: 1, // fallback-chain default
 		routerPolicy: "fallback-chain",
+	}
+
+	if savedConfigOK {
+		m.savedEmbedModel = cfg.Retrieval.EmbeddingModel
+		m.keepForcedRetrieval = opts.Force
+	}
+	if opts.RouterPolicy == "cheap-first" {
+		m.routerCursor = 2
 	}
 
 	// Pre-build inputs for every catalog entry. The new flow has the
@@ -280,7 +316,7 @@ func newWizardModel(ctx context.Context, opts Options) wizardModel {
 	// concepts.
 	m.inputs = make([]providerInputs, len(Catalog))
 	for i, e := range Catalog {
-		m.inputs[i] = m.newProviderInputs(e)
+		m.inputs[i] = m.newProviderInputsWithModels(e, models)
 	}
 
 	// --provider list (interactive) just hints at where to put the
@@ -310,31 +346,6 @@ func newWizardModel(ctx context.Context, opts Options) wizardModel {
 	return m
 }
 
-// hasAnyConfigured reports whether at least one provider has been
-// marked configured. Gates the Continue → stepActive transition;
-// without this guard the active picker would render an empty list.
-func (m wizardModel) hasAnyConfigured() bool {
-	for _, in := range m.inputs {
-		if in.configured {
-			return true
-		}
-	}
-	return false
-}
-
-// configuredCount returns the number of providers ready for stepActive.
-// Surfaced on the Continue row so the user can see progress at a
-// glance without counting ✓ markers.
-func (m wizardModel) configuredCount() int {
-	n := 0
-	for _, in := range m.inputs {
-		if in.configured {
-			n++
-		}
-	}
-	return n
-}
-
 // Init starts the spinner ticker for the live validation glyph and
 // warms the models.dev cache in the background. The warm matters
 // here: stepConfigure reads catalog.Curated synchronously when
@@ -346,6 +357,7 @@ func (m wizardModel) configuredCount() int {
 func (m wizardModel) Init() tea.Cmd {
 	return tea.Batch(
 		m.spin.Tick,
+		tea.RequestBackgroundColor,
 		func() tea.Msg { catalog.WarmModelsDev(); return nil },
 	)
 }
@@ -417,14 +429,7 @@ type embedPullDoneMsg struct {
 	err   error
 }
 
-// ollamaInstallDoneMsg reports the result of the terminal-attached installer.
-// sudo owns stdin, so its password prompt is visible to the user and the
-// password never enters yottacode.
-type ollamaInstallDoneMsg struct {
-	err error
-}
-
-// ollamaProbeDoneMsg reports the bounded post-install service check.
+// ollamaProbeDoneMsg reports the result of refreshing the Ollama model list.
 type ollamaProbeDoneMsg struct {
 	result OllamaProbeResult
 }
@@ -472,27 +477,23 @@ func pollCopilotLoginCmd(ctx context.Context, dc copilotauth.DeviceCode) tea.Cmd
 
 func (m wizardModel) viewCopilotLogin() string {
 	var b strings.Builder
-	w := lineWidthFor(m.width)
 	b.WriteString("\n  ")
 	b.WriteString(m.spin.View())
 	b.WriteString(" ")
-	b.WriteString(styleSelected.Render("waiting for device code authorization"))
+	b.WriteString(m.styles.selected.Render("waiting for device code authorization"))
 	b.WriteString("\n\n")
 	if m.copilotUserCode != "" {
 		b.WriteString("  ")
-		b.WriteString(styleHint.Render(truncate("Open "+m.copilotVerifyURI+" and enter code:", w-2)))
+		b.WriteString(m.styles.hint.Render("Open " + m.copilotVerifyURI + " and enter code:"))
 		b.WriteString("\n  ")
-		b.WriteString(stylePathHL.Render(m.copilotUserCode))
+		b.WriteString(m.styles.path.Render(m.copilotUserCode))
 		b.WriteString("\n")
 	}
-	b.WriteString("\n  ")
-	b.WriteString(styleMuted.Render("Ctrl-C to cancel."))
-	b.WriteString("\n")
 	return b.String()
 }
 
-// startOpenAIAuthLoginCmd does the synchronous prep phase of the
-// OAuth flow: starts the loopback listener, builds the auth URL,
+// startOpenAIAuthLoginCmd prepares the OAuth flow: starts the loopback
+// listener, builds the auth URL,
 // best-effort launches the browser. On success returns a
 // PendingLogin in openAIAuthURLReadyMsg so the wizard can render
 // the URL while the user is signing in. On failure (port bind
@@ -516,27 +517,24 @@ func (m wizardModel) viewOpenAIAuthLogin() string {
 	b.WriteString("\n  ")
 	b.WriteString(m.spin.View())
 	b.WriteString(" ")
-	b.WriteString(styleSelected.Render("waiting for browser sign-in"))
+	b.WriteString(m.styles.selected.Render("waiting for browser sign-in"))
 	b.WriteString("\n\n")
 	b.WriteString("  ")
-	b.WriteString(styleHint.Render(truncate("A browser window should have opened to OpenAI. Sign in there.", w-2)))
+	b.WriteString(m.styles.hint.Render(truncate("A browser window should have opened to OpenAI. Sign in there.", w-2)))
 	b.WriteString("\n")
 	if m.openAIAuthURL != "" {
 		b.WriteString("\n  ")
-		b.WriteString(styleHint.Render("If it didn't, paste this URL into your browser:"))
+		b.WriteString(m.styles.hint.Render("If it didn't, paste this URL into your browser:"))
 		b.WriteString("\n")
 		// Keep the complete URL visible. Wrapping at rune boundaries makes
 		// terminal selection copy the full value instead of copying a
 		// display-truncated URL with an ellipsis.
 		for _, line := range wrapURL(m.openAIAuthURL, w-2) {
 			b.WriteString("  ")
-			b.WriteString(stylePathHL.Render(line))
+			b.WriteString(m.styles.path.Render(line))
 			b.WriteString("\n")
 		}
 	}
-	b.WriteString("\n  ")
-	b.WriteString(styleMuted.Render("Ctrl-C to cancel."))
-	b.WriteString("\n")
 	return b.String()
 }
 
@@ -630,10 +628,10 @@ func (m wizardModel) viewOpenAIAuthScan() string {
 	b.WriteString("\n  ")
 	b.WriteString(m.spin.View())
 	b.WriteString(" ")
-	b.WriteString(styleSelected.Render("scanning available models"))
+	b.WriteString(m.styles.selected.Render("scanning available models"))
 	b.WriteString("\n\n")
 	b.WriteString("  ")
-	b.WriteString(styleHint.Render(truncate("Probing each candidate against the ChatGPT backend so the picker shows what your account actually supports. Takes a few seconds.", w-2)))
+	b.WriteString(m.styles.hint.Render(truncate("Probing each candidate against the ChatGPT backend so the picker shows what your account actually supports. Takes a few seconds.", w-2)))
 	b.WriteString("\n")
 	return b.String()
 }
@@ -644,17 +642,18 @@ func (m wizardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height
-		// Resize every per-provider textinput to fit the new
-		// terminal width. Floor of 20 keeps the inputs usable on
-		// very narrow terminals; ceiling of 80 keeps lines from
-		// stretching beyond comfortable reading width on wide
-		// monitors. We subtract 8 to leave room for the leading
-		// "  > " gutter and a trailing margin.
-		w := inputWidthFor(msg.Width)
+		m.manualPage = false
 		for i := range m.inputs {
-			m.inputs[i].key.SetWidth(w)
-			m.inputs[i].baseURL.SetWidth(w)
-			m.inputs[i].customModel.SetWidth(w)
+			m.inputs[i].resize(inputWidthFor(m.width))
+		}
+		return m, nil
+	case tea.BackgroundColorMsg:
+		if msg.Color != nil {
+			m.styles = newWizardStyles(m.palette, msg.IsDark())
+			m.spin.Style = m.styles.progress
+			for i := range m.inputs {
+				m.inputs[i].setStyles(m.styles.inputStyles())
+			}
 		}
 		return m, nil
 	case spinner.TickMsg:
@@ -744,28 +743,24 @@ func (m wizardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.step = stepDone
 		return m, tea.Quit
 	case embedPullDoneMsg:
+		if m.step != stepMemorySearch || !m.embedPulling {
+			return m, nil
+		}
 		m.embedPulling = false
 		if msg.err != nil {
-			m.embedPullErr = msg.err
+			m.err = errors.New("Download failed; check Ollama and retry")
 			return m, nil
 		}
 		m.embedChosenModel = msg.model
-		m.embedSubStep = false
-		m.providerCursor = m.configIdx
-		m.step = stepProviders
-		m.notice = msg.model + " pulled — semantic search enabled"
-		return m, nil
-	case ollamaInstallDoneMsg:
-		m.ollamaInstallErr = msg.err
-		m.installOllama = false
-		if msg.err != nil {
-			return m, nil
-		}
-		return m, probeOllamaAfterInstallCmd(m.ctx, 5)
+		m.ollamaProbe.Models = append(m.ollamaProbe.Models, msg.model)
+		return m.enterReview(), nil
 	case ollamaProbeDoneMsg:
-		m.ollamaProbe = msg.result
-		if !m.ollamaProbe.Reachable {
-			m.ollamaInstallErr = errors.New("Ollama installed but its service is not running")
+		m.ollamaProbing = false
+		if m.step == stepConfigure && m.configIdx < len(m.inputs) && m.inputs[m.configIdx].entry.Kind == "ollama" {
+			m.ollamaProbe = msg.result
+			m.err = nil
+			cmd := m.focusActiveConfigField()
+			return m, cmd
 		}
 		return m, nil
 	case copilotDeviceCodeMsg:
@@ -782,17 +777,25 @@ func (m wizardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.step = stepDone
 		return m, tea.Quit
 	case tea.PasteMsg:
+		m.manualPage = false
 		// v2 delivers bracketed pastes as their own message type rather
 		// than folding them into KeyPressMsg like v1's Paste-flagged
 		// runes did — this wizard's Update never gained a case for it,
 		// so a paste into the key/baseURL/project/model field was
 		// silently dropped. Only stepConfigure has free-text fields.
-		if m.step == stepConfigure && !m.embedSubStep {
+		if m.step == stepConfigure {
 			return m.updateConfigurePaste(msg)
 		}
 		return m, nil
 
 	case tea.KeyPressMsg:
+		switch msg.String() {
+		case "pgup":
+			return m.pageBody(-1), nil
+		case "pgdown":
+			return m.pageBody(1), nil
+		}
+		m.manualPage = false
 		// Global keys.
 		switch msg.String() {
 		case "ctrl+c":
@@ -829,165 +832,13 @@ func (m wizardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.updateActive(msg)
 		case stepRouter:
 			return m.updateRouter(msg)
+		case stepMemorySearch:
+			return m.updateMemorySearch(msg)
 		case stepReview:
 			return m.updateReview(msg)
 		}
 	}
 	return m, nil
-}
-
-// View dispatches to per-step renderers wrapped with the consistent
-// header/footer chrome.
-func (m wizardModel) View() tea.View {
-	v := tea.NewView(m.viewString())
-	// Alt-screen for the wizard: it's a modal one-shot flow, not a
-	// scrollback-friendly chat. Alt-screen repaints fully on resize so
-	// border/separator characters don't smear into the user's
-	// scrollback the way they do with inline rendering.
-	v.AltScreen = true
-	return v
-}
-
-func (m wizardModel) viewString() string {
-	if m.aborted {
-		return styleMuted.Render("aborted") + "\n"
-	}
-	if m.step == stepWriting {
-		return m.viewChrome("Writing configuration",
-			fmt.Sprintf("\n  %s saving %s\n",
-				m.spin.View(),
-				stylePathHL.Render(m.opts.ConfigPath)))
-	}
-	if m.step == stepOpenAIAuthLogin {
-		return m.viewChrome("Browser sign-in", m.viewOpenAIAuthLogin())
-	}
-	if m.step == stepOpenAIAuthScan {
-		return m.viewChrome("Discovering models", m.viewOpenAIAuthScan())
-	}
-	if m.step == stepCopilotLogin {
-		return m.viewChrome("GitHub Copilot sign-in", m.viewCopilotLogin())
-	}
-	if m.step == stepDone {
-		if m.err != nil {
-			return m.viewChrome("Done",
-				"\n"+styleErr.Render("error: "+m.err.Error())+"\n")
-		}
-		return m.viewChrome("Done", m.viewDoneSummary())
-	}
-	switch m.step {
-	case stepWelcome:
-		return m.viewChrome(stepLabels[m.step], m.viewWelcome())
-	case stepProviders:
-		return m.viewChrome(stepLabels[m.step], m.viewProviders())
-	case stepConfigure:
-		return m.viewChrome(m.configHeading(), m.viewConfigure())
-	case stepActive:
-		return m.viewChrome(stepLabels[m.step], m.viewActive())
-	case stepRouter:
-		return m.viewChrome(stepLabels[m.step], m.viewRouter())
-	case stepReview:
-		return m.viewChrome(stepLabels[m.step], m.viewReview())
-	}
-	return ""
-}
-
-// viewChrome wraps a step body with the standard header (logo + step
-// counter + section title) and footer (key hints). The chrome is the
-// thing that makes the wizard feel like one coherent program rather
-// than a stack of unrelated screens. Every styled segment is
-// truncated to fit the terminal width so resize never produces wrapped
-// lines that stack the rest of the screen vertically.
-func (m wizardModel) viewChrome(title, body string) string {
-	var b strings.Builder
-	w := lineWidthFor(m.width)
-	b.WriteString("\n  ")
-	b.WriteString(styleTitle.Render("yottacode"))
-	b.WriteString(" ")
-	b.WriteString(styleMuted.Render("setup wizard"))
-	b.WriteString("\n  ")
-	// headerCounter adapts to width itself (dots-row vs label-only)
-	// because the dots are styled per-segment and can't be truncated
-	// after composition without slicing through ANSI escapes.
-	b.WriteString(styleStep.Render(m.headerCounter(w)))
-	b.WriteString("\n\n  ")
-	b.WriteString(styleHeading.Render(truncate(title, w)))
-	b.WriteString("\n")
-	b.WriteString(body)
-	if m.err != nil {
-		b.WriteString("\n  ")
-		b.WriteString(styleErr.Render(truncate("• "+m.err.Error(), w)))
-	} else if m.notice != "" {
-		b.WriteString("\n  ")
-		b.WriteString(styleHint.Render(truncate("• "+m.notice, w)))
-	}
-	b.WriteString("\n  ")
-	// Footer keys are the second-most common wrap source after long
-	// option descriptions: "tab next field · enter continue · ctrl+s
-	// skip key · esc back" is 64 visible chars, which wraps on
-	// anything < 70 cols. footerKeys truncates internally before
-	// styling so we don't slice through ANSI escapes.
-	b.WriteString(m.footerKeys(w))
-	b.WriteString("\n")
-	return b.String()
-}
-
-// headerCounter renders the "Step X of N   ● ● ◉ ◯ ◯ ◯ ◯" progress
-// indicator. The dots are styled per-segment, so we can't truncate
-// the composed string after the fact (ANSI escapes inflate the rune
-// count). Instead we pick a representation that fits the supplied
-// width up front: full dots-row when there's room, label-only on
-// narrow terminals.
-func (m wizardModel) headerCounter(width int) string {
-	n := stepNumber(m.step)
-	if n == 0 {
-		return ""
-	}
-	label := fmt.Sprintf("Step %d of %d", n, totalSteps)
-	// Dots cost: 7 visible runes + 6 separator spaces + 3-space
-	// gap before the dots = 16 visible width. Falls back to label-
-	// only when the budget can't carry both.
-	const dotsVisibleWidth = 16
-	if width < lipgloss.Width(label)+dotsVisibleWidth {
-		return label
-	}
-	dots := make([]string, totalSteps)
-	for i := 0; i < totalSteps; i++ {
-		switch {
-		case i+1 < n:
-			dots[i] = styleProgress.Render("●")
-		case i+1 == n:
-			dots[i] = styleMuted.Render("◉")
-		default:
-			dots[i] = styleDim.Render("○")
-		}
-	}
-	return label + "   " + strings.Join(dots, " ")
-}
-
-// footerKeys returns the per-step keybinding hint, truncated to fit
-// the supplied width. We truncate BEFORE styling so the rune-count
-// truncation doesn't slice through ANSI escapes (which would emit
-// unterminated colors and a visually broken footer). The hint
-// strings are tuned to fit 60 cols at the longest; on narrower
-// terminals the tail clips to "…" rather than wrapping.
-func (m wizardModel) footerKeys(width int) string {
-	plain := ""
-	switch m.step {
-	case stepWelcome:
-		plain = "enter continue · esc quit"
-	case stepProviders:
-		plain = "↑↓ move · enter configure · esc back"
-	case stepConfigure:
-		plain = "tab next field · enter continue · ctrl+s skip key · esc back"
-	case stepActive, stepRouter:
-		plain = "↑↓ choose · enter continue · esc back"
-	case stepReview:
-		plain = "↑↓ choose · enter select · y write · n abort · b back"
-	}
-	if plain == "" {
-		return ""
-	}
-	return styleHint.Render(truncate(plain, width))
 }
 
 // goBack moves the step pointer one screen earlier. Empty
@@ -1000,12 +851,6 @@ func (m wizardModel) goBack() wizardModel {
 	case stepProviders:
 		m.step = stepWelcome
 	case stepConfigure:
-		if m.embedSubStep {
-			m.embedSubStep = false
-			m.embedPulling = false
-			m.embedPullErr = nil
-			return m
-		}
 		// Return to the provider list with the cursor on the row the
 		// user was just editing — preserves orientation across the
 		// back-and-forth pattern that's now the dominant flow.
@@ -1017,13 +862,20 @@ func (m wizardModel) goBack() wizardModel {
 		// the natural back step is the provider list itself.
 		m.step = stepProviders
 	case stepRouter:
-		// stepRouter is currently skipped from the wizard flow — kept
-		// for symmetry so re-enabling restores the back-edge cleanly.
 		m.step = stepActive
+	case stepMemorySearch:
+		if m.embedPulling {
+			return m
+		}
+		if m.embedConfirm || m.embedModelPicker {
+			return m.backFromModelPicker()
+		}
+		m.step = stepActive
+		if m.opts.EnableRouter {
+			m.step = stepRouter
+		}
 	case stepReview:
-		// Was: stepAutoMemory. Skipped to match the forward flow
-		// Active → Review.
-		m.step = stepActive
+		return m.enterMemorySearch()
 	}
 	return m
 }
@@ -1046,18 +898,24 @@ func (m wizardModel) updateWelcome(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 func (m wizardModel) viewWelcome() string {
 	var b strings.Builder
 	w := lineWidthFor(m.width)
-	bulletW := w - 4 // leading "    → "
-	b.WriteString("\n  " + truncate("Welcome — let's set up yottacode in under a minute.", w) + "\n\n")
-	b.WriteString("  This wizard will:\n")
-	b.WriteString("    " + styleProgress.Render("→") + " " + truncate("enable one or more providers (Anthropic, OpenAI, Gemini, xAI, Ollama, …)", bulletW) + "\n")
-	b.WriteString("    " + styleProgress.Render("→") + " " + truncate("collect API keys (saved to ~/.yottacode/.env, mode 0600)", bulletW) + "\n")
-	b.WriteString("    " + styleProgress.Render("→") + " " + truncate("pick a default model and (optionally) a multi-provider router", bulletW) + "\n")
-	b.WriteString("    " + styleProgress.Render("→") + " " + truncate("write ~/.yottacode/config.toml", bulletW) + "\n")
+	bulletW := w - 6 // leading "    → "
+	b.WriteString("\n  " + truncate("Set up an AI coding assistant.", w-2) + "\n\n")
+	for _, line := range []string{
+		"Connect a provider: sign in, use an API key, or run Ollama locally.",
+		"Choose the chat model that will answer and help with code.",
+		keywordSearchDefault,
+		"Semantic search also matches notes by meaning.",
+	} {
+		if bulletW > 0 {
+			b.WriteString("    " + m.styles.progress.Render("→") + " " +
+				strings.ReplaceAll(ansi.Wrap(line, bulletW, ""), "\n", "\n      ") + "\n")
+		}
+	}
 
 	hasOllama := m.ollamaProbe.Reachable
 	hasEnv := len(m.envSnap.SuggestedProviders) > 0
 	if hasOllama || m.existingCfg || hasEnv {
-		b.WriteString("\n  " + styleHeading.Render("Detected") + "\n")
+		b.WriteString("\n  " + m.styles.heading.Render("Detected") + "\n")
 		// labelW = visual width reserved for the row label so the
 		// detail column lines up across rows. "existing config" is
 		// the longest label at 15 runes; pad to 17 for breathing room.
@@ -1072,30 +930,19 @@ func (m wizardModel) viewWelcome() string {
 			b.WriteString(prefix + truncate(detail, budget) + "\n")
 		}
 		if hasOllama {
-			detail := m.ollamaProbe.BaseURL
-			if n := len(m.ollamaProbe.Models); n > 0 {
-				detail += "  ·  " + fmt.Sprintf("%d %s", n, pluralModels(n))
-			}
-			row(styleOK, "✓", "ollama running", detail)
+			detail := ollamaOrigin(m.ollamaProbe.BaseURL)
+			detail += fmt.Sprintf(" · %d chat / %d search models",
+				len(m.ollamaProbe.assistantModels()), len(DetectEmbeddingModels(m.ollamaProbe.Models)))
+			row(m.styles.ok, "✓", "ollama running", detail)
 		}
 		if m.existingCfg {
-			row(styleWarn, "◐", "existing config", "tunables preserved · providers merged")
+			row(m.styles.warn, "◐", "existing config", "tunables preserved · providers merged")
 		}
 		if hasEnv {
-			row(styleOK, "✓", "env keys", strings.Join(m.envSnap.SuggestedProviders, ", "))
+			row(m.styles.ok, "✓", "env keys", strings.Join(m.envSnap.SuggestedProviders, ", "))
 		}
 	}
 	return b.String()
-}
-
-// pluralModels returns "model" for 1 and "models" otherwise. Tiny
-// helper so the wizard never reads "1 models" anywhere — the welcome
-// screen and the provider list both render counts.
-func pluralModels(n int) string {
-	if n == 1 {
-		return "model"
-	}
-	return "models"
 }
 
 // =============================================================================
@@ -1134,8 +981,8 @@ func (m wizardModel) updateProviders(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 	case "enter":
 		if m.cursorTarget() == continueRowIdx {
-			if !m.hasAnyConfigured() {
-				m.err = errors.New("configure at least one provider first")
+			if len(m.activeChoices()) == 0 {
+				m.err = errors.New("configure a provider with a chat model first")
 				return m, nil
 			}
 			m.err = nil
@@ -1162,116 +1009,116 @@ func (m wizardModel) updateProviders(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-func (m wizardModel) viewProviders() string {
-	var b strings.Builder
+func (m wizardModel) viewProviders() stepBody {
+	var b stepBody
 	w := lineWidthFor(m.width)
-	header := "Pick a provider to configure. "
-	hint := styleHint.Render(truncate("Press Enter to configure; ✓ rows are ready.", w-len(header)))
-	b.WriteString("\n  " + truncate(header, w) + hint + "\n\n")
+	indent := "  "
+	if w < 24 {
+		indent = ""
+	}
+	rowW := w - 2*len(indent)
+	header := "Enter to configure; ✓ means ready."
+	b.WriteString("\n" + indent + m.styles.hint.Render(truncate(header, rowW)) + "\n\n")
+	nameW := 0
+	for _, e := range Catalog {
+		nameW = max(nameW, lipgloss.Width(e.Name))
+	}
 	for i, e := range Catalog {
-		// Status marker. ✓ for configured rows, dim · for unconfigured.
-		// Cursor signal is the green full-row highlight bar (matches
-		// the chat TUI's slash palette).
-		configured := i < len(m.inputs) && m.inputs[i].configured
-		envHas := e.APIKeyEnv != "" && m.envSnap.Present[e.APIKeyEnv]
-		ollamaReach := e.Name == "ollama" && m.ollamaProbe.Reachable
-		ollamaModels := 0
-		if ollamaReach {
-			ollamaModels = len(m.ollamaProbe.Models)
+		ready := i < len(m.inputs) && m.inputs[i].hasAssistant()
+		badge := ""
+		badgeStyle := m.styles.muted
+		if e.Name == "ollama" {
+			badge = "[not running]"
+			if m.ollamaProbe.Reachable {
+				badge = fmt.Sprintf("[%d chat]", len(m.ollamaProbe.assistantModels()))
+				badgeStyle = m.styles.ok
+			}
 		}
 
-		if i == m.providerCursor {
-			// Cursor row: build plain content, paint with full-row bar.
-			marker := "·"
-			if configured {
-				marker = "✓"
+		// Reserve separate cursor and readiness columns so focus never
+		// hides which providers are ready or shifts the text.
+		cursor := " "
+		focused := i == m.providerCursor
+		if focused {
+			b.markFocus()
+			cursor = m.styles.ok.Render("❯")
+		}
+		marker := " "
+		if ready {
+			marker = m.styles.ok.Render("✓")
+		}
+		contentW := rowW - 4 // cursor and readiness columns
+		if contentW <= 0 {
+			b.WriteString(cursor)
+			if ready && rowW >= 3 {
+				b.WriteString(" " + marker)
 			}
-			content := marker + " " + e.Name
-			if e.APIKeyEnv != "" {
-				content += " [$" + e.APIKeyEnv + "]"
-			}
-			if e.Name == "ollama" {
-				if ollamaReach {
-					content += fmt.Sprintf(" [%d %s]", ollamaModels, pluralModels(ollamaModels))
-				} else {
-					content += " [not running]"
-				}
-			}
-			b.WriteString(m.renderRowBar(content) + "\n")
-		} else {
-			// Bullet and "absent" badges render muted (not dim) so the
-			// whole row stays legible. The present/ready states keep their
-			// green (styleOK), so muted-vs-green still signals set/unset.
-			marker := styleMuted.Render("·")
-			// Unconfigured names render in the terminal default
-			// foreground (bright, like the Welcome page) so the provider
-			// list is easy to scan; configured rows stay accented.
-			nameStyle := lipgloss.NewStyle()
-			if configured {
-				marker = styleOK.Render("✓")
-				nameStyle = styleSelected
-			}
-			envBadge := ""
-			if envHas {
-				envBadge = " " + styleOK.Render("[$"+e.APIKeyEnv+"]")
-			} else if e.APIKeyEnv != "" {
-				envBadge = " " + styleMuted.Render("[$"+e.APIKeyEnv+"]")
-			}
-			ollamaBadge := ""
-			if e.Name == "ollama" {
-				if ollamaReach {
-					ollamaBadge = " " + styleOK.Render(fmt.Sprintf("[%d %s]", ollamaModels, pluralModels(ollamaModels)))
-				} else {
-					ollamaBadge = " " + styleMuted.Render("[not running]")
-				}
-			}
-			firstRowFixed := lipgloss.Width("  "+marker+" ") + lipgloss.Width(envBadge)
-			firstRowBudget := w - firstRowFixed
+			b.WriteString("\n")
+			continue
+		}
+		prefix := indent + cursor + " " + marker + " "
+		name := truncate(e.Name, contentW)
+		gap := nameW - lipgloss.Width(name) + 2
+		descW := contentW - nameW - 2
+		if badge != "" {
+			badgeW := lipgloss.Width(badge)
 			switch {
-			case firstRowBudget-lipgloss.Width(ollamaBadge) >= len(e.Name):
-				fmt.Fprintf(&b, "  %s %s%s\n",
-					marker, nameStyle.Render(e.Name), envBadge+ollamaBadge)
-			case firstRowBudget >= len(e.Name):
-				fmt.Fprintf(&b, "  %s %s%s\n",
-					marker, nameStyle.Render(e.Name), envBadge)
+			case descW >= badgeW+3: // leave room for a description and separator
+				descW -= badgeW + 1
+			case contentW >= lipgloss.Width(name)+badgeW+1:
+				descW = 0 // at narrow widths, keep the status next to the name
 			default:
-				fmt.Fprintf(&b, "  %s %s%s\n",
-					marker, nameStyle.Render(truncate(e.Name, firstRowBudget)), envBadge)
+				badge = ""
 			}
 		}
-		// Second row: 8-char indent, note text only. Muted (not dim)
-		// regardless of cursor — readable as a description, but still a
-		// step below the name above so it doesn't compete with the bar.
-		noteW := w - 8
-		fmt.Fprintf(&b, "        %s\n", styleMuted.Render(truncate(e.Note, noteW)))
+		desc := ""
+		if descW > 0 {
+			desc = strings.Repeat(" ", gap) + truncate(e.Note, descW)
+		}
+		if badge != "" {
+			badge = " " + badge
+		}
+
+		row := ""
+		if focused {
+			row = m.styles.optionSelected.Width(contentW).Render(name + desc + badge)
+		} else {
+			if ready {
+				name = m.styles.selected.Render(name)
+			}
+			row = name + m.styles.muted.Render(desc) + badgeStyle.Render(badge)
+		}
+		b.WriteString(prefix + row + "\n")
 	}
-	// Continue sentinel row. Always rendered, but the label and
-	// cursor styling change based on whether anything's configured —
-	// dim when nothing is, accented when at least one provider is
-	// ready (a quiet "you can advance now" signal). Cursor signal is
-	// the green highlight bar (matches chat TUI's slash palette).
+	// Continue remains a separate action below the catalog.
 	b.WriteString("\n")
-	n := m.configuredCount()
-	contLabel := "Continue →"
-	contStyle := styleSelected
-	if n == 0 {
-		contLabel = "Continue → (configure at least one provider first)"
-		contStyle = styleDim
-	} else {
+	n := len(m.activeChoices())
+	contLabel := "Continue → (choose a chat model first)"
+	contStyle := m.styles.dim
+	if n > 0 {
+		contStyle = m.styles.selected
 		contLabel = fmt.Sprintf("Continue →  (%d %s ready)", n, pluralProviders(n))
+		if lipgloss.Width(contLabel) > rowW-2 {
+			contLabel = fmt.Sprintf("Continue → %d ready", n)
+		}
 	}
-	contLabel = truncate(contLabel, w-4)
+	// Continue can receive focus even before a provider is ready.
+	cursor := " "
+	contLabel = truncate(contLabel, rowW-2)
 	if m.providerCursor == len(Catalog) {
-		b.WriteString(m.renderRowBar(contLabel) + "\n")
+		b.markFocus()
+		cursor = m.styles.ok.Render("❯")
+		if rowW > 2 {
+			contLabel = m.styles.optionSelected.Width(rowW - 2).Render(contLabel)
+		}
 	} else {
-		b.WriteString("  " + contStyle.Render(contLabel) + "\n")
+		contLabel = contStyle.Render(contLabel)
 	}
-	return b.String()
+	b.WriteString(indent + cursor + " " + contLabel + "\n")
+	return b
 }
 
-// pluralProviders mirrors pluralModels for provider-count messaging.
-// Defined separately so changing one verb form doesn't accidentally
-// shift the other.
+// pluralProviders formats the provider count on the Continue row.
 func pluralProviders(n int) string {
 	if n == 1 {
 		return "provider"
@@ -1284,6 +1131,10 @@ func pluralProviders(n int) string {
 // =============================================================================
 
 func (m wizardModel) newProviderInputs(e CatalogEntry) providerInputs {
+	return m.newProviderInputsWithModels(e, curatedAssistantModels)
+}
+
+func (m wizardModel) newProviderInputsWithModels(e CatalogEntry, models func(string) []catalog.Model) providerInputs {
 	in := providerInputs{
 		entry: e,
 	}
@@ -1313,6 +1164,7 @@ func (m wizardModel) newProviderInputs(e CatalogEntry) providerInputs {
 	in.customModel.Placeholder = FreeFormModelPlaceholder(e.Name)
 	in.customModel.CharLimit = 128
 	in.customModel.SetWidth(w)
+	in.setStyles(m.styles.inputStyles())
 
 	// Pre-fill model defaults for free-form providers where we have a
 	// reasonable starting tag — saves the user from typing one out
@@ -1333,9 +1185,11 @@ func (m wizardModel) newProviderInputs(e CatalogEntry) providerInputs {
 	// knows what to type, but the empty-model guard in the save
 	// handler forces an explicit pick.
 	switch {
-	case e.Name == "ollama" && m.ollamaProbe.Reachable && len(m.ollamaProbe.Models) > 0:
-		in.customModel.SetValue(m.ollamaProbe.Models[0])
-		in.chosenModel = m.ollamaProbe.Models[0]
+	case e.Kind == "ollama" && m.ollamaProbe.Reachable:
+		if ids := m.ollamaProbe.assistantModels(); len(ids) > 0 {
+			in.customModel.SetValue(ids[0])
+			in.chosenModel = ids[0]
+		}
 	case e.Kind == "openai-auth":
 		const openAIAuthDefault = "gpt-5.5"
 		in.customModel.SetValue(openAIAuthDefault)
@@ -1361,7 +1215,7 @@ func (m wizardModel) newProviderInputs(e CatalogEntry) providerInputs {
 	// "discovered after sign-in" hint instead of the misleading
 	// "yotta-models refresh" suggestion.
 	if catalog.IsCuratedKind(e.Kind) && e.Kind != "openai-auth" && e.Kind != "copilot" {
-		in.curatedModels = catalog.Curated(e.Kind)
+		in.curatedModels = models(e.Kind)
 		if len(in.curatedModels) > 0 {
 			in.chosenModel = in.curatedModels[0].ID
 		}
@@ -1411,9 +1265,6 @@ func FreeFormModelPlaceholder(name string) string {
 
 // configHeading builds the per-provider configure header.
 func (m wizardModel) configHeading() string {
-	if m.embedSubStep {
-		return "Configure semantic memory"
-	}
 	if m.configIdx >= len(m.inputs) {
 		return "Configure provider"
 	}
@@ -1449,7 +1300,7 @@ func (m *wizardModel) focusActiveConfigField() tea.Cmd {
 		// Model pickers drive selection via arrow keys, so no
 		// textinput needs focus. Free-form providers still focus
 		// customModel so typed model tags are accepted.
-		if !m.modelPickerActive(*in) {
+		if !m.modelPickerActive(*in) && !m.ollamaNeedsChat(*in) {
 			return in.customModel.Focus()
 		}
 	}
@@ -1503,13 +1354,18 @@ func (m wizardModel) fieldKind() string {
 }
 
 func (m wizardModel) updateConfigure(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
-	if m.embedSubStep {
-		return m.updateEmbedSubStep(msg)
-	}
 	if m.configIdx >= len(m.inputs) {
 		return m, nil
 	}
 	in := &m.inputs[m.configIdx]
+	if in.entry.Kind == "ollama" {
+		if msg.String() == "ctrl+r" || (msg.String() == "r" && m.ollamaNeedsChat(*in)) {
+			return m.refreshOllama()
+		}
+		if m.ollamaProbing || m.ollamaNeedsChat(*in) {
+			return m, nil
+		}
+	}
 	// When a picker is active (curated cloud providers, or Ollama with
 	// detected local models), Down/Up navigate the model list rather
 	// than switching wizard fields. Tab/Shift+Tab still switch fields
@@ -1653,6 +1509,10 @@ func (m wizardModel) updateConfigure(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 					m.err = errors.New("model tag required")
 					return m, nil
 				}
+				if isEmbeddingModel(name) {
+					m.err = fmt.Errorf("%q is for search; enter a chat model", name)
+					return m, nil
+				}
 				in.chosenModel = name
 			}
 			m.err = nil
@@ -1673,24 +1533,7 @@ func (m wizardModel) updateConfigure(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				in.baseURL.SetValue(VertexBaseURL(in.vertexFamily, project))
 			}
 			m.inputs[m.configIdx].configured = true
-			if in.entry.Kind == "ollama" {
-				detected := DetectEmbeddingModels(m.ollamaProbe.Models)
-				if len(detected) > 0 {
-					m.embedChosenModel = detected[0]
-				}
-				if !m.ollamaProbe.Reachable {
-					if spec, err := DetectOllamaInstallCommand(); err == nil {
-						m.ollamaInstall = spec
-						m.installOllama = true
-					} else {
-						m.ollamaInstallErr = err
-					}
-				}
-				m.embedSubStep = true
-				m.embedCursor = 0
-				m.embedPullErr = nil
-				return m, nil
-			}
+
 			m.providerCursor = m.configIdx
 			m.step = stepProviders
 			return m, nil
@@ -1757,7 +1600,7 @@ func (m wizardModel) updateConfigurePaste(msg tea.PasteMsg) (tea.Model, tea.Cmd)
 	case "baseURL":
 		in.baseURL, cmd = in.baseURL.Update(msg)
 	case "model":
-		if !m.modelPickerActive(*in) {
+		if !m.modelPickerActive(*in) && !m.ollamaNeedsChat(*in) && !(in.entry.Kind == "ollama" && m.ollamaProbing) {
 			in.customModel, cmd = in.customModel.Update(msg)
 		}
 	}
@@ -1777,7 +1620,7 @@ func (m *wizardModel) applyVertexFamily(f VertexFamily) {
 	in.modelCursor = 0
 	in.chosenModel = ""
 	if catalog.IsCuratedKind(entry.Kind) {
-		in.curatedModels = catalog.Curated(entry.Kind)
+		in.curatedModels = curatedAssistantModels(entry.Kind)
 		if len(in.curatedModels) > 0 {
 			in.chosenModel = in.curatedModels[0].ID
 		}
@@ -1807,10 +1650,38 @@ func (m wizardModel) modelPickerIDs(in providerInputs) []string {
 		}
 		return ids
 	}
-	if in.entry.Name == "ollama" && len(m.ollamaProbe.Models) > 0 {
-		return m.ollamaProbe.Models
+	if in.entry.Kind == "ollama" && m.ollamaProbe.Reachable {
+		return m.ollamaProbe.assistantModels()
 	}
 	return nil
+}
+
+func curatedAssistantModels(kind string) []catalog.Model {
+	var models []catalog.Model
+	for _, model := range catalog.Curated(kind) {
+		if !isEmbeddingModel(model.ID) && model.MaxOutput != 1 {
+			models = append(models, model)
+		}
+	}
+	return models
+}
+
+func (m wizardModel) ollamaNeedsChat(in providerInputs) bool {
+	return in.entry.Kind == "ollama" && (!m.ollamaProbe.Reachable || len(m.ollamaProbe.assistantModels()) == 0)
+}
+
+func (m wizardModel) refreshOllama() (tea.Model, tea.Cmd) {
+	if m.ollamaProbing {
+		return m, nil
+	}
+	m.ollamaProbing = true
+	// An explicit recheck invalidates the wizard selection until a model
+	// is picked again. Unselected on-disk profiles remain untouched by merge.
+	m.inputs[m.configIdx].configured = false
+	m.inputs[m.configIdx].modelCursor = 0
+	return m, tea.Batch(m.spin.Tick, func() tea.Msg {
+		return ollamaProbeDoneMsg{result: ProbeOllama(m.ctx, "")}
+	})
 }
 
 func effectiveProviderEntry(in providerInputs) CatalogEntry {
@@ -1858,69 +1729,82 @@ func prevField(in providerInputs) int {
 	return 0
 }
 
-func (m wizardModel) viewConfigure() string {
-	if m.embedSubStep {
-		return m.viewEmbedSubStep()
-	}
+func (m wizardModel) viewConfigure() stepBody {
 	if m.configIdx >= len(m.inputs) {
-		return ""
+		return stepBody{}
 	}
 	in := m.inputs[m.configIdx]
-	var b strings.Builder
+	var b stepBody
 	w := lineWidthFor(m.width)
 	b.WriteString("\n")
-	kindLabel := "  " + styleMuted.Render("kind:     ")
+	kindLabel := "  " + m.styles.muted.Render("kind:     ")
 	b.WriteString(kindLabel + truncate(in.entry.Kind, w-lipgloss.Width(kindLabel)) + "\n")
-	urlLabel := "  " + styleMuted.Render("base URL: ")
+	urlLabel := "  " + m.styles.muted.Render("base URL: ")
 	if in.entry.Name == "custom" {
-		b.WriteString(urlLabel + styleDim.Render("(enter below)") + "\n")
+		b.WriteString(urlLabel + m.styles.dim.Render("(enter below)") + "\n")
 	} else {
-		b.WriteString(urlLabel + stylePathHL.Render(truncate(in.entry.BaseURL, w-lipgloss.Width(urlLabel))) + "\n")
+		baseURL := in.entry.BaseURL
+		if in.entry.Kind == "ollama" {
+			baseURL = ollamaOrigin(m.ollamaProbe.BaseURL)
+			if baseURL == "" {
+				baseURL = "(unknown)"
+			}
+		}
+		b.WriteString(urlLabel + m.styles.path.Render(truncate(baseURL, w-lipgloss.Width(urlLabel))) + "\n")
 	}
 	b.WriteString("\n")
 
 	// Vertex family row.
 	if isCombinedVertexEntry(in.entry) || strings.HasPrefix(in.entry.Name, "vertex-") {
-		b.WriteString("  " + fieldHeading("Model family", m.fieldKind() == "family"))
+		b.WriteString("  " + m.fieldHeading("Model family", m.fieldKind() == "family"))
 		b.WriteString("\n")
 		families := []VertexFamily{VertexFamilyGemini, VertexFamilyClaude}
 		for _, family := range families {
 			cursor := "    "
 			if m.fieldKind() == "family" && in.vertexFamily == family {
+				b.markFocus()
 				cursor = "  ▸ "
 			}
 			label := cursor + family.Label()
 			if in.vertexFamily == family {
 				label += " ✓"
 			}
-			b.WriteString(styleDim.Render(truncate(label, w-2)))
+			style := m.styles.muted
+			if m.fieldKind() == "family" && in.vertexFamily == family {
+				style = m.styles.selected
+			}
+			b.WriteString(style.Render(truncate(label, w-2)))
 			b.WriteString("\n")
 		}
 		b.WriteString("  ")
-		b.WriteString(styleDim.Render(truncate("↑↓ choose Gemini or Claude; each uses a different Vertex API", w-2)))
+		b.WriteString(m.styles.dim.Render(truncate("↑↓ choose Gemini or Claude; each uses a different Vertex API", w-2)))
 		b.WriteString("\n\n")
 	}
 
 	// Key row.
 	if in.entry.APIKeyEnv != "" {
-		b.WriteString("  " + fieldHeading("API key", m.fieldKind() == "key"))
-		b.WriteString("\n  ")
+		b.WriteString("  " + m.fieldHeading("API key", m.fieldKind() == "key"))
+		b.WriteString("\n")
+		if m.fieldKind() == "key" {
+			b.markFocus()
+		}
+		b.WriteString("  ")
 		switch {
 		case in.envHas:
 			line := "✓ found in env $" + in.entry.APIKeyEnv + " — using as-is"
-			b.WriteString(styleOK.Render(truncate(line, w-2)))
+			b.WriteString(m.styles.ok.Render(truncate(line, w-2)))
 		case in.skipKey:
 			line := "• skipped — set $" + in.entry.APIKeyEnv + " before launching"
-			b.WriteString(styleHint.Render(truncate(line, w-2)))
+			b.WriteString(m.styles.hint.Render(truncate(line, w-2)))
 		default:
 			keyView := in.key.View()
 			b.WriteString(keyView)
 			b.WriteString("  ")
-			glyphWidth := w - lipgloss.Width(keyView) - 2
-			b.WriteString(validationGlyph(in, m.spin.View(), glyphWidth))
+			glyphWidth := w - lipgloss.Width(keyView) - 4
+			b.WriteString(m.validationGlyph(in, m.spin.View(), glyphWidth))
 		}
 		b.WriteString("\n  ")
-		b.WriteString(styleDim.Render(truncate("env var: $"+in.entry.APIKeyEnv, w-2)))
+		b.WriteString(m.styles.dim.Render(truncate("env var: $"+in.entry.APIKeyEnv, w-2)))
 		// Provider-specific contextual help on validation failure. NIM
 		// keys minted from build.nvidia.com are commonly scoped to a
 		// single model, so /chat/completions returns 404 when the key
@@ -1930,7 +1814,7 @@ func (m wizardModel) viewConfigure() string {
 		// a preemptive warning on the provider-pick screen.
 		if in.entry.Name == "nvidia-nim" && in.validation.HTTPStatus == 404 {
 			b.WriteString("\n  ")
-			b.WriteString(styleDim.Render(truncate("NVIDIA NIM keys are often per-model. Check build.nvidia.com.", w-2)))
+			b.WriteString(m.styles.dim.Render(truncate("NVIDIA NIM keys are often per-model. Check build.nvidia.com.", w-2)))
 		}
 		b.WriteString("\n\n")
 	}
@@ -1939,27 +1823,33 @@ func (m wizardModel) viewConfigure() string {
 	// project id and selected family so users do not have to edit a long
 	// endpoint by hand.
 	if in.entry.Kind == "vertex" || in.entry.Kind == "vertex-anthropic" {
-		b.WriteString("  " + fieldHeading("GCP project", m.fieldKind() == "project"))
-		b.WriteString("\n  ")
-		b.WriteString(in.project.View())
+		b.WriteString("  " + m.fieldHeading("GCP project", m.fieldKind() == "project"))
+		b.WriteString("\n")
+		if m.fieldKind() == "project" {
+			b.markFocus()
+		}
+		b.WriteString("  " + in.project.View())
 		b.WriteString("\n")
 		project := strings.TrimSpace(in.project.Value())
 		b.WriteString("  ")
-		b.WriteString(styleDim.Render(truncate("full URL: "+VertexBaseURL(in.vertexFamily, project), w-2)))
+		b.WriteString(m.styles.dim.Render(truncate("full URL: "+VertexBaseURL(in.vertexFamily, project), w-2)))
 		b.WriteString("\n\n")
 	}
 
 	// Custom base URL row. Vertex derives its full URL from the GCP
 	// project field above, so users do not edit the raw endpoint.
 	if in.entry.Name == "custom" {
-		b.WriteString("  " + fieldHeading("Base URL", m.fieldKind() == "baseURL"))
-		b.WriteString("\n  ")
-		b.WriteString(in.baseURL.View())
+		b.WriteString("  " + m.fieldHeading("Base URL", m.fieldKind() == "baseURL"))
+		b.WriteString("\n")
+		if m.fieldKind() == "baseURL" {
+			b.markFocus()
+		}
+		b.WriteString("  " + in.baseURL.View())
 		b.WriteString("\n\n")
 	}
 
 	// Model row.
-	b.WriteString("  " + fieldHeading("Default model", m.fieldKind() == "model"))
+	b.WriteString("  " + m.fieldHeading("Assistant model", m.fieldKind() == "model"))
 	b.WriteString("\n")
 	if len(in.curatedModels) > 0 {
 		// Compute the largest model-name pad that still leaves room
@@ -1967,7 +1857,7 @@ func (m wizardModel) viewConfigure() string {
 		// this terminal width. Falls back to 28 (the historic value)
 		// on wide terminals and shrinks gracefully on narrow ones —
 		// never wider than the longest name in the list.
-		nameW := curatedModelNameColumnWidth(in.curatedModels, lineWidthFor(m.width))
+		nameW := curatedModelNameColumnWidth(in.curatedModels, w)
 		for i, model := range in.curatedModels {
 			label := truncate(model.Label(), nameW)
 			selected := i == in.modelCursor && m.fieldKind() == "model"
@@ -1977,6 +1867,9 @@ func (m wizardModel) viewConfigure() string {
 				ctxLabel = fmt.Sprintf("ctx %dK", model.ContextWindow/1000)
 			}
 			if selected {
+				if w < 32 {
+					label = model.Label()
+				}
 				// Cursor row: plain content, full-row bar.
 				content := label
 				if pad := nameW - lipgloss.Width(label); pad > 0 {
@@ -1988,270 +1881,321 @@ func (m wizardModel) viewConfigure() string {
 				if ctxLabel != "" {
 					content += "  " + ctxLabel
 				}
+				b.markFocus()
 				b.WriteString(m.renderRowBar(content) + "\n")
 			} else {
 				name := lipgloss.NewStyle().Width(nameW).Render(label)
 				line := name
 				if chips != "" {
-					line += "  " + styleMuted.Render(chips)
+					line += "  " + m.styles.muted.Render(chips)
 				}
 				if ctxLabel != "" {
-					line += "  " + styleMuted.Render(ctxLabel)
+					line += "  " + m.styles.muted.Render(ctxLabel)
 				}
 				b.WriteString("  " + truncate(line, lineWidthFor(m.width)) + "\n")
 			}
 		}
-	} else if in.entry.Name == "ollama" && len(m.ollamaProbe.Models) > 0 {
-		for i, model := range m.ollamaProbe.Models {
+	} else if m.ollamaProbing && in.entry.Kind == "ollama" || m.ollamaNeedsChat(in) {
+		status := "No Ollama chat models installed."
+		guidance := "Embedding models are for search only."
+		if !m.ollamaProbe.Reachable {
+			status = "Cannot reach Ollama."
+			guidance = "Check OLLAMA_HOST or run ollama serve."
+		}
+		lines := []string{
+			status, guidance,
+			"Run: ollama pull llama3.1:8b",
+			"Then press r to refresh, or Esc to",
+			"choose another provider.",
+		}
+		if m.ollamaProbing {
+			lines = []string{"Checking for chat models…"}
+		}
+		b.markFocus()
+		for _, line := range lines {
+			b.WriteString(ansi.Wrap(line, w, "") + "\n")
+		}
+	} else if ids := m.modelPickerIDs(in); len(ids) > 0 {
+		for i, model := range ids {
 			selected := i == in.modelCursor && m.fieldKind() == "model"
 			label := truncate(model, w-2)
 			if selected {
+				b.markFocus()
 				b.WriteString(m.renderRowBar(label) + "\n")
 				continue
 			}
 			b.WriteString("  " + label + "\n")
 		}
 	} else {
-		b.WriteString("  ")
-		b.WriteString(in.customModel.View())
+		if m.fieldKind() == "model" {
+			b.markFocus()
+		}
+		b.WriteString("  " + in.customModel.View())
 		switch {
 		case in.entry.Kind == "openai-auth":
 			b.WriteString("\n  ")
-			b.WriteString(styleHint.Render("(your full model list is discovered after browser sign-in below — gpt-5.5 is the universal default)"))
+			b.WriteString(m.styles.hint.Render("(your full model list is discovered after browser sign-in below — gpt-5.5 is the universal default)"))
 		case in.entry.Kind == "copilot":
 			b.WriteString("\n  ")
-			b.WriteString(styleHint.Render("(your model list is cached after device code sign-in — run `yottacode copilot-auth login` after setup)"))
+			b.WriteString(m.styles.hint.Render("(your model list is cached after device code sign-in — run `yottacode copilot-auth login` after setup)"))
 		case catalog.IsCuratedKind(in.entry.Kind):
 			b.WriteString("\n  ")
-			b.WriteString(styleHint.Render("(catalog empty — run `go run ./cmd/yotta-models refresh` to populate)"))
+			b.WriteString(m.styles.hint.Render("(catalog empty — run `go run ./cmd/yotta-models refresh` to populate)"))
 		}
 	}
-	return b.String()
+	return b
 }
 
 // ---------------------------------------------------------------------------
-// Embedding model sub-step (shown after Ollama provider configuration)
+// stepMemorySearch
 // ---------------------------------------------------------------------------
 
-func probeOllamaAfterInstallCmd(ctx context.Context, attempts int) tea.Cmd {
-	return func() tea.Msg {
-		if attempts < 1 {
-			attempts = 1
-		}
-		for i := 0; i < attempts; i++ {
-			result := ProbeOllama(ctx, "")
-			if result.Reachable || i == attempts-1 {
-				return ollamaProbeDoneMsg{result: result}
-			}
-			select {
-			case <-ctx.Done():
-				return ollamaProbeDoneMsg{result: result}
-			case <-time.After(750 * time.Millisecond):
-			}
-		}
-		return ollamaProbeDoneMsg{}
+const keywordSearchDefault = "Keyword memory search works by default without Ollama."
+
+const (
+	searchEnable = iota
+	searchSkip
+)
+
+// searchOptions puts the saved model first if it is still installed, then
+// prefers recognized local models over any downloads.
+func (m wizardModel) searchOptions() []EmbeddingModelInfo {
+	if m.ollamaProbe.embeddingEndpoint() == "" {
+		return nil
 	}
+	var options []EmbeddingModelInfo
+	saved := strings.TrimSuffix(strings.TrimSpace(m.savedEmbedModel), ":latest")
+	if saved != "" {
+		for _, name := range m.ollamaProbe.Models {
+			if strings.TrimSuffix(strings.TrimSpace(name), ":latest") == saved {
+				options = append(options, EmbeddingModelInfo{Name: saved, Desc: "installed"})
+				break
+			}
+		}
+	}
+	for _, name := range DetectEmbeddingModels(m.ollamaProbe.Models) {
+		if len(options) == 0 || options[0].Name != name {
+			options = append(options, EmbeddingModelInfo{Name: name, Desc: "installed"})
+		}
+	}
+	if len(options) == 0 {
+		return KnownEmbeddingModels
+	}
+	return options
 }
-func (m wizardModel) updateEmbedSubStep(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
-	if m.installOllama {
-		switch msg.String() {
-		case "enter", "y":
-			m.installOllama = false
-			spec := m.ollamaInstall
-			m.ollamaInstallErr = nil
-			return m, tea.ExecProcess(exec.Command(spec.Command, spec.Args...), func(err error) tea.Msg {
-				return ollamaInstallDoneMsg{err: err}
-			})
-		case "n", "esc":
-			m.installOllama = false
-			m.ollamaInstallErr = errors.New("installation skipped")
-			return m, nil
-		}
-		return m, nil
-	}
+
+func hasAlternateSearchModels(options []EmbeddingModelInfo) bool {
+	return len(options) > 1 && options[0].Size == ""
+}
+
+func (m wizardModel) keepsRetrieval() bool {
+	return m.existingCfg && (!m.opts.Force || m.keepForcedRetrieval)
+}
+
+func (m wizardModel) enterReview() wizardModel {
+	m.finalPlan = m.assemblePlan()
+	m.reviewCursor = 0
+	m.step = stepReview
+	return m
+}
+
+func (m wizardModel) enterMemorySearch() wizardModel {
+	m.step = stepMemorySearch
+	m.embedModelPicker = false
+	m.embedConfirm = false
+	m.embedChosenModel = ""
+	m.embedCursor = searchSkip
+	m.err = nil
+	return m
+}
+
+func (m wizardModel) backFromModelPicker() wizardModel {
+	m.embedModelPicker = false
+	m.embedConfirm = false
+	m.embedChosenModel = ""
+	m.embedCursor = searchSkip
+	m.err = nil
+	return m
+}
+
+func (m wizardModel) openModelPicker() wizardModel {
+	m.embedModelPicker = true
+	m.embedCursor = 0 // Back
+	return m
+}
+
+func (m wizardModel) updateMemorySearch(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if m.embedPulling {
 		return m, nil
 	}
-
-	// Detected mode: let the same picker choose whether to enable the
-	// already-installed embedding model or skip semantic search.
-	if m.embedChosenModel != "" && m.embedPullErr == nil {
-		switch msg.String() {
-		case "up", "k":
-			if m.embedCursor > 0 {
-				m.embedCursor--
-			}
-		case "down", "j":
-			if m.embedCursor < 1 {
-				m.embedCursor++
-			}
-		case "enter", "y":
-			if m.embedCursor == 1 {
-				m.embedChosenModel = ""
-			}
-			m.embedSubStep = false
-			m.providerCursor = m.configIdx
-			m.step = stepProviders
-			return m, nil
-		case "n":
+	if m.ollamaProbe.embeddingEndpoint() == "" {
+		// Skip is the only action, even if the previous focus was on a model.
+		m = m.backFromModelPicker()
+		if msg.String() == "enter" {
 			m.embedChosenModel = ""
-			m.embedSubStep = false
-			m.providerCursor = m.configIdx
-			m.step = stepProviders
-			return m, nil
+			return m.enterReview(), nil
 		}
 		return m, nil
 	}
 
-	// Pull error: enter retries the same model, esc skips.
-	if m.embedPullErr != nil {
+	options := m.searchOptions()
+	if m.embedConfirm {
 		switch msg.String() {
+		case "up", "k", "shift+tab", "down", "j", "tab":
+			m.embedCursor = 1 - m.embedCursor
 		case "enter":
-			model := KnownEmbeddingModels[m.embedCursor].Name
+			if m.embedCursor == 0 {
+				return m.backFromModelPicker(), nil
+			}
+			l := m.layout()
+			if l.bodyTotal > l.bodyRows {
+				return m, nil // Do not accept consent with a clipped disclosure.
+			}
+			option := options[0]
+			if m.embedModelPicker {
+				option = options[m.embedConsentOption]
+			}
+			if option.Size == "" {
+				m.embedChosenModel = option.Name
+				return m.enterReview(), nil
+			}
 			m.embedPulling = true
-			m.embedPullErr = nil
-			baseURL := m.ollamaProbe.BaseURL
+			m.err = nil
+			baseURL := m.ollamaProbe.embeddingEndpoint()
 			return m, tea.Batch(m.spin.Tick, func() tea.Msg {
-				err := OllamaPull(m.ctx, baseURL, model)
-				return embedPullDoneMsg{model: model, err: err}
+				err := OllamaPull(m.ctx, baseURL, option.Name)
+				return embedPullDoneMsg{model: option.Name, err: err}
 			})
-		case "esc":
-			m.embedPullErr = nil
-			m.embedSubStep = false
-			m.providerCursor = m.configIdx
-			m.step = stepProviders
+		}
+		return m, nil
+	}
+	if !m.embedModelPicker {
+		switch msg.String() {
+		case "up", "k", "shift+tab":
+			m.embedCursor = searchEnable
+		case "down", "j", "tab":
+			m.embedCursor = searchSkip
+		case "m":
+			if hasAlternateSearchModels(options) {
+				return m.openModelPicker(), nil
+			}
+		case "enter":
+			if m.embedCursor == searchSkip {
+				m.embedChosenModel = ""
+				return m.enterReview(), nil
+			}
+			if options[0].Size != "" {
+				// Opening setup is not permission to download.
+				return m.openModelPicker(), nil
+			}
+			m.embedConfirm, m.embedCursor = true, 0 // Back is the safe default.
 			return m, nil
 		}
 		return m, nil
 	}
 
-	// Picker mode: 3 rows.
+	last := len(options) // Row 0 is Back, model choices start at row 1.
 	switch msg.String() {
-	case "up", "k":
-		if m.embedCursor > 0 {
-			m.embedCursor--
-		}
-	case "down", "j":
-		if m.embedCursor < 2 {
-			m.embedCursor++
-		}
+	case "up", "k", "shift+tab":
+		m.embedCursor = max(0, m.embedCursor-1)
+		m.err = nil
+	case "down", "j", "tab":
+		m.embedCursor = min(last, m.embedCursor+1)
+		m.err = nil
 	case "enter":
-		if m.embedCursor == 2 {
-			m.embedSubStep = false
-			m.providerCursor = m.configIdx
-			m.step = stepProviders
-			return m, nil
+		if m.embedCursor == 0 {
+			return m.backFromModelPicker(), nil
 		}
-		model := KnownEmbeddingModels[m.embedCursor].Name
-		m.embedPulling = true
-		m.embedPullErr = nil
-		baseURL := m.ollamaProbe.BaseURL
-		return m, tea.Batch(m.spin.Tick, func() tea.Msg {
-			err := OllamaPull(m.ctx, baseURL, model)
-			return embedPullDoneMsg{model: model, err: err}
-		})
+		m.embedConsentOption = m.embedCursor - 1
+		m.embedConfirm, m.embedCursor = true, 0
+		return m, nil
 	}
 	return m, nil
 }
 
-func (m wizardModel) viewEmbedSubStep() string {
-	var b strings.Builder
+func (m wizardModel) viewMemorySearch() stepBody {
+	var b stepBody
 	w := lineWidthFor(m.width)
-	if m.installOllama {
-		b.WriteString("\n  ")
-		b.WriteString(styleHeading.Render("Advanced semantic memory uses Ollama"))
-		b.WriteString("\n\n  ")
-		b.WriteString(styleHint.Render(truncate("Ollama is not running. Install it now? The installer may ask for your sudo password in this terminal; yottacode never sees or stores that password.", w-2)))
-		b.WriteString("\n\n  Command: " + m.ollamaInstall.Display + "\n\n  ")
-		b.WriteString(styleHint.Render("Enter/y install · n/esc skip"))
-		b.WriteString("\n")
-		return b.String()
+	line := func(text string) {
+		b.WriteString(ansi.Wrap(text, w, "") + "\n")
 	}
-	if m.ollamaInstallErr != nil {
-		b.WriteString("\n  ")
-		b.WriteString(styleErr.Render(truncate("Ollama setup: "+m.ollamaInstallErr.Error(), w-2)))
-		b.WriteString("\n  ")
-		b.WriteString(styleHint.Render(truncate("Install Ollama manually, start it with `ollama serve`, and rerun setup. Keyword memory remains available.", w-2)))
-		b.WriteString("\n")
-	}
-
-	if m.embedPulling {
-		b.WriteString("\n  ")
-		b.WriteString(m.spin.View())
-		b.WriteString(" ")
-		b.WriteString(truncate("pulling embedding model...", w-4))
-		b.WriteString("\n\n  ")
-		b.WriteString(styleHint.Render(truncate("This may take a minute for the first download.", w-2)))
-		b.WriteString("\n")
-		return b.String()
-	}
-
-	if m.embedPullErr != nil {
-		b.WriteString("\n  ")
-		b.WriteString(styleErr.Render(truncate("pull failed: "+m.embedPullErr.Error(), w-2)))
-		b.WriteString("\n\n  ")
-		b.WriteString(styleHint.Render(truncate("Enter to retry, esc to skip.", w-2)))
-		b.WriteString("\n")
-		return b.String()
-	}
-
-	if m.embedChosenModel != "" {
-		b.WriteString("\n  ")
-		b.WriteString(styleOK.Render("found: ") + truncate(m.embedChosenModel, w-10))
-		b.WriteString("\n\n  ")
-		b.WriteString(truncate("Enable semantic memory search?", w-2))
-		b.WriteString("\n  ")
-		b.WriteString(styleHint.Render(truncate("Uses the detected local embedding model for relevance-scored memory.", w-2)))
-		b.WriteString("\n\n")
-		rows := []struct {
-			label string
-			desc  string
-		}{
-			{"Yes", m.embedChosenModel},
-			{"Skip", "use keyword search only (BM25)"},
+	endpoint := m.ollamaProbe.embeddingEndpoint()
+	if m.embedConfirm && endpoint != "" {
+		if m.embedPulling {
+			line("Downloading an embedding model…")
+			return b
 		}
-		for i, r := range rows {
-			labelStyle := lipgloss.NewStyle()
-			if i == m.embedCursor {
-				b.WriteString(m.renderRowBar(r.label+"  "+r.desc) + "\n")
-				continue
+		line("Send prompts and memory notes to Ollama:")
+		line(endpoint)
+		line("Automatic recall can send past chats for indexing.")
+		action := "Allow embeddings"
+		if m.embedModelPicker && m.searchOptions()[m.embedConsentOption].Size != "" {
+			action = "Allow embeddings and download"
+		}
+		m.renderMemoryChoices(&b, []string{"Back", action}, m.embedCursor)
+		return b
+	}
+	if endpoint == "" || !m.embedModelPicker {
+		skip := "Skip for now (keyword search only)"
+		if m.keepsRetrieval() {
+			skip = "Skip for now (keep existing settings)"
+		}
+		if endpoint == "" {
+			if origin := ollamaOrigin(m.ollamaProbe.BaseURL); origin != "" {
+				line("Ollama destination: " + origin)
 			}
-			line := labelStyle.Render(r.label) + "  " + styleMuted.Render(r.desc)
-			b.WriteString("  " + truncate(line, w-2) + "\n")
+			if !m.ollamaProbe.Reachable {
+				line("Ollama status: Unreachable")
+			} else {
+				line("Remote or unverified Ollama: semantic setup deferred.")
+				if m.keepsRetrieval() {
+					line("Skip keeps existing retrieval settings unchanged.")
+				}
+			}
+			line("To enable semantic search later, install or start Ollama locally, then run /setup in the TUI and restart yottacode.")
+			b.WriteString("\n")
+			m.renderMemoryChoices(&b, []string{skip}, 0)
+			if m.ollamaProbe.BaseURL != "" {
+				// Show the destination first, even if Skip is below the fold.
+				b.focus = 0
+			}
+			return b
 		}
-		return b.String()
+
+		line("yottacode searches saved notes by keyword out of the box. Adding a local Ollama embedding model lets it match notes by meaning even when the exact wording differs.")
+		b.WriteString("\n")
+		status := "Detected locally"
+		// Wrap before styling so the marker remains intact on narrow screens.
+		wrapped := ansi.Wrap("Ollama status: ● "+status, w, "")
+		b.WriteString(strings.Replace(wrapped, "●", m.styles.ok.Render("●"), 1) + "\n\n")
+		options := m.searchOptions()
+		recommended := options[0]
+		detail := "installed, no download"
+		if recommended.Size != "" {
+			detail = recommended.Size
+		}
+		action := "Enable semantic search with " + recommended.Name + " (" + detail + ")"
+		m.renderMemoryChoices(&b, []string{action, skip}, m.embedCursor)
+		return b
 	}
 
-	// Picker mode.
-	b.WriteString("\n  ")
-	b.WriteString(truncate("Enable semantic memory search?", w-2))
-	b.WriteString("\n  ")
-	b.WriteString(styleHint.Render(truncate("Uses a small local embedding model for relevance-scored memory.", w-2)))
-	b.WriteString("\n\n")
-
-	type row struct {
-		label string
-		desc  string
+	options := m.searchOptions()
+	switch {
+	case options[0].Size != "":
+		line("Choose an embedding model to download for the semantic search.")
+	default:
+		line("Choose an installed embedding model for the semantic search.")
 	}
-	rows := []row{
-		{KnownEmbeddingModels[0].Name, KnownEmbeddingModels[0].Desc + " · " + KnownEmbeddingModels[0].Size},
-		{KnownEmbeddingModels[1].Name, KnownEmbeddingModels[1].Desc + " · " + KnownEmbeddingModels[1].Size},
-		{"Skip", "use keyword search only (BM25)"},
-	}
-	for i, r := range rows {
-		cursor := "  "
-		// Non-cursor labels render in the terminal default foreground
-		// (bright, like the Welcome page) so every option is easy to
-		// spot — a dim label here was getting overlooked entirely.
-		labelStyle := lipgloss.NewStyle()
-		if i == m.embedCursor {
-			cursor = styleSelected.Render("> ")
-			labelStyle = styleSelected
+	labels := []string{"Back"}
+	for _, option := range options {
+		if option.Size == "" {
+			labels = append(labels, "Use "+option.Name+" · installed")
+		} else {
+			labels = append(labels, "Download "+option.Name+" · "+option.Size+" · "+option.Desc)
 		}
-		line := cursor + labelStyle.Render(r.label) + "  " + styleMuted.Render(r.desc)
-		b.WriteString(truncate(line, w) + "\n")
 	}
-	return b.String()
+	m.renderMemoryChoices(&b, labels, m.embedCursor)
+	return b
 }
 
 // wizardCapChips renders the "thinking · vision · pdf"-style chip
@@ -2304,11 +2248,11 @@ func curatedModelNameColumnWidth(models []catalog.Model, lineW int) int {
 	return widest
 }
 
-func fieldHeading(label string, active bool) string {
+func (m wizardModel) fieldHeading(label string, active bool) string {
 	if active {
-		return styleSelected.Render("▸ " + label)
+		return m.styles.selected.Render("▸ " + label)
 	}
-	return styleMuted.Render("  " + label)
+	return m.styles.muted.Render("  " + label)
 }
 
 // validationGlyph renders the key-field's trailing status text,
@@ -2318,9 +2262,9 @@ func fieldHeading(label string, active bool) string {
 // would push the line past the terminal width and wrap the rest of
 // the screen. Truncate the plain label before styling so we never
 // slice through an ANSI escape.
-func validationGlyph(in providerInputs, spinView string, maxWidth int) string {
+func (m wizardModel) validationGlyph(in providerInputs, spinView string, maxWidth int) string {
 	if in.validating {
-		return styleHint.Render(truncate(spinView+" checking…", maxWidth))
+		return m.styles.hint.Render(truncate(spinView+" checking…", maxWidth))
 	}
 	switch in.validation.Status {
 	case ValidationOK:
@@ -2331,14 +2275,14 @@ func validationGlyph(in providerInputs, spinView string, maxWidth int) string {
 		if d := in.validation.Detail; d != "" && d != "ok" {
 			label = "key valid · " + d
 		}
-		return styleOK.Render(truncate("✓ "+label, maxWidth))
+		return m.styles.ok.Render(truncate("✓ "+label, maxWidth))
 	case ValidationFailed:
-		return styleErr.Render(truncate("✗ "+in.validation.Detail, maxWidth))
+		return m.styles.err.Render(truncate("✗ "+in.validation.Detail, maxWidth))
 	}
 	if in.validation.Detail != "" {
-		return styleDim.Render(truncate("· "+in.validation.Detail, maxWidth))
+		return m.styles.dim.Render(truncate("· "+in.validation.Detail, maxWidth))
 	}
-	return styleDim.Render(truncate("  enter validate", maxWidth))
+	return m.styles.dim.Render(truncate("  enter validate", maxWidth))
 }
 
 // =============================================================================
@@ -2358,17 +2302,15 @@ func (m wizardModel) updateActive(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 	case "enter":
 		if len(choices) == 0 {
-			m.err = errors.New("no provider:model combos available")
+			m.err = errors.New("no chat model selected (Esc to configure a provider)")
 			return m, nil
 		}
 		m.err = nil
-		// Skip stepRouter — see comment on totalSteps. Reintroducing the
-		// router screen is a one-line change here plus restoring its
-		// stepNumber mapping.
-		m.finalPlan = m.assemblePlan()
-		m.reviewBody = m.finalPlan.RenderTOML()
-		m.reviewCursor = 0
-		m.step = stepReview
+		if m.opts.EnableRouter {
+			m.step = stepRouter
+			return m, nil
+		}
+		return m.enterMemorySearch(), nil
 	}
 	return m, nil
 }
@@ -2379,7 +2321,7 @@ func (m wizardModel) activeChoices() [][2]string {
 		// configured is the inclusion test now — m.inputs is one slot
 		// per Catalog entry, so iterating without the filter would
 		// surface providers the user hasn't touched.
-		if in.configured && in.chosenModel != "" {
+		if in.hasAssistant() {
 			entry := effectiveProviderEntry(in)
 			out = append(out, [2]string{entry.Name, in.chosenModel})
 		}
@@ -2387,11 +2329,15 @@ func (m wizardModel) activeChoices() [][2]string {
 	return out
 }
 
-func (m wizardModel) viewActive() string {
+func (m wizardModel) viewActive() stepBody {
 	choices := m.activeChoices()
-	var b strings.Builder
+	var b stepBody
 	w := lineWidthFor(m.width)
-	b.WriteString("\n  " + truncate("Pick the default — the provider:model that loads on launch.", w) + "\n\n")
+	if len(choices) == 0 {
+		b.WriteString("\n  No chat model selected.\n  Esc: configure a provider.\n")
+		return b
+	}
+	b.WriteString("\n  " + truncate("Choose the assistant to use when yottacode starts.", w) + "\n\n")
 	for i, ch := range choices {
 		// Truncate the model tail (which is the variable-length
 		// piece) so the line as a whole fits in the budget.
@@ -2399,14 +2345,15 @@ func (m wizardModel) viewActive() string {
 		// model tail at w - 4 - len(provider) - 1 (colon + padding).
 		tail := truncate(ch[1], w-4-len(ch[0])-1)
 		if i == m.activeCursor {
+			b.markFocus()
 			b.WriteString(m.renderRowBar(ch[0]+":"+tail) + "\n")
 		} else {
 			fmt.Fprintf(&b, "  %s%s\n",
-				styleSelected.Render(ch[0]),
-				styleMuted.Render(":"+tail))
+				m.styles.selected.Render(ch[0]),
+				m.styles.muted.Render(":"+tail))
 		}
 	}
-	return b.String()
+	return b
 }
 
 // =============================================================================
@@ -2434,26 +2381,21 @@ func (m wizardModel) updateRouter(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.routerEnabled = true
 			m.routerPolicy = "cheap-first"
 		}
-		// Skip the router step entirely if the user picked "off" with
-		// only one provider; nothing to fall back to.
-		if m.routerEnabled && len(m.inputs) < 2 {
+		if m.routerEnabled && len(m.activeChoices()) < 2 {
 			m.err = errors.New("router needs at least two providers")
 			return m, nil
 		}
 		m.err = nil
-		m.finalPlan = m.assemblePlan()
-		m.reviewBody = m.finalPlan.RenderTOML()
-		m.reviewCursor = 0
-		m.step = stepReview
+		return m.enterMemorySearch(), nil
 	}
 	return m, nil
 }
 
-func (m wizardModel) viewRouter() string {
-	var b strings.Builder
+func (m wizardModel) viewRouter() stepBody {
+	var b stepBody
 	w := lineWidthFor(m.width)
 	b.WriteString("\n  " + truncate("Multi-provider router falls through on early failure.", w) + "\n  ")
-	b.WriteString(styleHint.Render(truncate("Skip this if you're not sure — you can /provider edit later.", w)))
+	b.WriteString(m.styles.hint.Render(truncate("Skip this if you're not sure — you can /provider edit later.", w)))
 	b.WriteString("\n\n")
 	options := []struct {
 		label string
@@ -2480,16 +2422,17 @@ func (m wizardModel) viewRouter() string {
 		}
 		desc := truncate(o.desc, descBudget)
 		if i == m.routerCursor {
+			b.markFocus()
 			b.WriteString(m.renderRowBar(o.label+pad+"  "+desc) + "\n")
 		} else {
 			// Default-foreground label (bright, like the Welcome page);
 			// muted — not dim — description so both stay legible.
 			fmt.Fprintf(&b, "  %s%s  %s\n",
 				o.label, pad,
-				styleMuted.Render(desc))
+				m.styles.muted.Render(desc))
 		}
 	}
-	return b.String()
+	return b
 }
 
 // =============================================================================
@@ -2517,7 +2460,7 @@ func (m wizardModel) updateReview(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		case 0:
 			return m.startWrite()
 		case 1:
-			m.step = stepActive
+			return m.goBack(), nil
 		case 2:
 			m.aborted = true
 			return m, tea.Quit
@@ -2526,7 +2469,7 @@ func (m wizardModel) updateReview(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.aborted = true
 		return m, tea.Quit
 	case "b":
-		m.step = stepActive
+		return m.goBack(), nil
 	}
 	return m, nil
 }
@@ -2549,94 +2492,85 @@ func (m wizardModel) startWrite() (tea.Model, tea.Cmd) {
 	})
 }
 
-func (m wizardModel) viewReview() string {
-	var b strings.Builder
-	w := lineWidthFor(m.width)
-	b.WriteString("\n  " + truncate("Review what will be written:", w) + "\n\n")
-
-	// Summary chips. Each row's variable tail (a path or a comma-
-	// joined list) gets truncated to fit the remaining budget after
-	// the styled "config: " / ".env:   " / "active: " label, which
-	// is rendered by lipgloss so we measure it with lipgloss.Width
-	// rather than len() to skip ANSI escapes.
-	configLabel := "  " + styleMuted.Render("config: ")
-	b.WriteString(configLabel + stylePathHL.Render(truncate(m.opts.ConfigPath, w-lipgloss.Width(configLabel))) + "\n")
-
-	envLabel := "  " + styleMuted.Render(".env:   ")
-	if !m.finalPlan.SkipEnvWrite && len(m.finalPlan.EnvKeys) > 0 {
-		count := styleDim.Render(fmt.Sprintf("  (%d key(s), mode 0600)", len(m.finalPlan.EnvKeys)))
-		budget := w - lipgloss.Width(envLabel) - lipgloss.Width(count)
-		b.WriteString(envLabel + stylePathHL.Render(truncate(m.opts.EnvPath, budget)) + count + "\n")
-	} else {
-		b.WriteString(envLabel +
-			styleDim.Render(truncate("not written (every key already in env)", w-lipgloss.Width(envLabel))) + "\n")
-	}
-
-	activeLabel := "  " + styleMuted.Render("active: ")
-	activeText := m.finalPlan.ActiveProvider + ":" + m.finalPlan.ActiveModel
-	b.WriteString(activeLabel + styleSelected.Render(truncate(activeText, w-lipgloss.Width(activeLabel))) + "\n")
-
-	if m.finalPlan.EnableRouter {
-		routerLabel := "  " + styleMuted.Render("router: ")
-		policy := styleSelected.Render(m.finalPlan.RouterPolicy)
-		dash := " — "
-		budget := w - lipgloss.Width(routerLabel) - lipgloss.Width(policy) - len(dash)
-		tail := styleDim.Render(dash + truncate(strings.Join(m.finalPlan.RouterCandList, ", "), budget))
-		b.WriteString(routerLabel + policy + tail + "\n")
-	}
-	if m.finalPlan.EmbeddingModel != "" {
-		searchLabel := "  " + styleMuted.Render("search: ")
-		searchText := "semantic (" + m.finalPlan.EmbeddingModel + ")"
-		b.WriteString(searchLabel + styleSelected.Render(truncate(searchText, w-lipgloss.Width(searchLabel))) + "\n")
-	}
-	if m.existingCfg && !m.opts.Force {
-		b.WriteString("  " + styleHint.Render(truncate("merging into existing config — tunables (context / retrieval) preserved", w)) + "\n\n")
-	}
-	if m.existingCfg && m.opts.Force {
-		b.WriteString("  " + styleWarn.Render(truncate("--force: existing config will be backed up to *.bak-<ts>", w)) + "\n\n")
-	}
-	b.WriteString("\n  " + styleHeading.Render("Action") + "\n")
-	actions := []struct {
-		label string
-		desc  string
-	}{
-		{"Write config", "save config.toml and any entered keys"},
-		{"Back", "return to default model selection"},
-		{"Abort", "exit without writing"},
-	}
-	for i, action := range actions {
-		line := action.label + "  " + action.desc
-		if i == m.reviewCursor {
-			b.WriteString(m.renderRowBar(line) + "\n")
-			continue
+func (m wizardModel) viewReview() stepBody {
+	var b stepBody
+	w, _ := reviewBodySize(m.width)
+	plan := m.finalPlan
+	const labelWidth = len("Memory search:")
+	row := func(label, value string) {
+		label += ":"
+		indent := "  "
+		if w < 8 {
+			indent = ""
 		}
-		budget := w - lipgloss.Width(action.label) - 4
-		b.WriteString("  " + action.label + "  " + styleMuted.Render(truncate(action.desc, budget)) + "\n")
+		prefix := indent + m.styles.muted.Render(label) + strings.Repeat(" ", labelWidth-len(label)+2)
+		valueCol := len(indent) + labelWidth + 2
+		if w-valueCol < 12 {
+			// Stack the value below its label when aligned columns would
+			// leave too little room to read it.
+			b.WriteString(truncate(indent+m.styles.muted.Render(label), w) + "\n")
+			prefix, valueCol = indent, len(indent)
+		}
+		b.WriteString(prefix + strings.ReplaceAll(ansi.Wrap(value, w-valueCol, ""), "\n", "\n"+strings.Repeat(" ", valueCol)) + "\n")
+	}
+	b.WriteString(m.styles.heading.Render("Selected Configuration") + "\n")
+	row("Assistant", plan.ActiveProvider+" · "+plan.ActiveModel)
+	search := "Keyword only (semantic search skipped)"
+	if plan.EmbeddingModel != "" {
+		search = "Semantic search selected · " + plan.EmbeddingModel
+	} else if m.keepsRetrieval() {
+		search = "Keep existing settings"
+	}
+	row("Memory search", search)
+	if plan.EnableRouter {
+		row("Router", plan.RouterPolicy)
 	}
 	b.WriteString("\n")
 
-	// File preview.
-	b.WriteString("  " + styleHeading.Render("config.toml preview") + "\n")
-	b.WriteString(indentPreview(m.reviewBody, "    ", previewWidthFor(m.width)))
-	return b.String()
+	b.WriteString(m.styles.heading.Render("Changes to Apply") + "\n")
+	configAction := "new file"
+	if m.existingCfg {
+		if m.opts.Force {
+			configAction = "back up and replace"
+		} else {
+			configAction = "merge"
+		}
+	}
+	home, _ := os.UserHomeDir()
+	row("Config file", reviewPath(m.opts.ConfigPath, home)+" ("+configAction+")")
+	switch {
+	case m.opts.SkipEnvWrite || plan.SkipEnvWrite:
+		row("API keys", ".env write disabled")
+	case len(plan.EnvKeys) > 0:
+		row("API keys", reviewPath(m.opts.EnvPath, home)+" (0600)")
+	default:
+		row("API keys", "No new keys to save")
+	}
+
+	b.WriteString("\n")
+	for i, label := range []string{"Save and finish", "Back", "Quit without saving"} {
+		marker := " "
+		label = truncate(label, w-2)
+		if i == m.reviewCursor {
+			b.markFocus()
+			// Match the TUI picker: a green cursor outside the highlighted label.
+			marker = m.styles.ok.Render("❯")
+			label = m.styles.optionSelected.Render(label)
+		}
+		b.WriteString(marker + " " + label + "\n")
+	}
+	return b
 }
 
-func boolWord(b bool) string {
-	if b {
-		return "on"
+func reviewPath(path, home string) string {
+	// Do not rewrite relative destinations or normalize away components
+	// (such as symlink/..) that may affect how the destination resolves.
+	if filepath.IsAbs(path) && filepath.IsAbs(home) && filepath.Clean(path) == path {
+		if rel, err := filepath.Rel(home, path); err == nil && filepath.IsLocal(rel) {
+			return filepath.Join("~", rel)
+		}
 	}
-	return "off"
-}
-
-func indentPreview(body, indent string, width int) string {
-	lines := strings.Split(strings.TrimRight(body, "\n"), "\n")
-	var b strings.Builder
-	for _, l := range lines {
-		b.WriteString(indent)
-		b.WriteString(styleDim.Render(truncate(l, width)))
-		b.WriteString("\n")
-	}
-	return b.String()
+	return path
 }
 
 // =============================================================================
@@ -2647,7 +2581,7 @@ func (m wizardModel) viewDoneSummary() string {
 	var b strings.Builder
 	w := lineWidthFor(m.width)
 	b.WriteString("\n  ")
-	b.WriteString(styleOK.Render("✓") + " setup complete.\n\n")
+	b.WriteString(m.styles.ok.Render("✓") + " setup complete.\n\n")
 	// Each path line is "    • <verb>     → <path>"; the verb +
 	// arrow chunk is fixed-width, so the path is the variable
 	// piece we truncate. pathBudget = w - prefix length, where
@@ -2656,26 +2590,26 @@ func (m wizardModel) viewDoneSummary() string {
 	const pathPrefix = 19
 	if m.outcome.WroteBackup {
 		fmt.Fprintf(&b, "    %s backed up → %s\n",
-			styleMuted.Render("•"),
-			stylePathHL.Render(truncate(m.outcome.BackupPath, w-pathPrefix)))
+			m.styles.muted.Render("•"),
+			m.styles.path.Render(truncate(m.outcome.BackupPath, w-pathPrefix)))
 	}
 	if m.outcome.WroteConfig {
 		fmt.Fprintf(&b, "    %s wrote     → %s\n",
-			styleMuted.Render("•"),
-			stylePathHL.Render(truncate(m.outcome.ConfigPath, w-pathPrefix)))
+			m.styles.muted.Render("•"),
+			m.styles.path.Render(truncate(m.outcome.ConfigPath, w-pathPrefix)))
 	}
 	if m.outcome.WroteEnv {
-		mode := styleDim.Render("(0600)")
+		mode := m.styles.dim.Render("(0600)")
 		fmt.Fprintf(&b, "    %s wrote     → %s %s\n",
-			styleMuted.Render("•"),
-			stylePathHL.Render(truncate(m.outcome.EnvPath, w-pathPrefix-lipgloss.Width(mode)-1)),
+			m.styles.muted.Render("•"),
+			m.styles.path.Render(truncate(m.outcome.EnvPath, w-pathPrefix-lipgloss.Width(mode)-1)),
 			mode)
 		// Tell the user yottacode reads keys from this file
 		// automatically. Without this, users assume they need to keep
 		// "export ANTHROPIC_API_KEY=…" in their shell rc forever and
 		// get a worse story than the wizard set up for them.
 		hint := "yottacode reads keys from this file — no need to export them in your shell."
-		b.WriteString("      " + styleHint.Render(truncate(hint, w-6)) + "\n")
+		b.WriteString("      " + m.styles.hint.Render(truncate(hint, w-6)) + "\n")
 	}
 	// openai-auth runs the OAuth flow inline as stepOpenAIAuthLogin,
 	// then a model scan as stepOpenAIAuthScan, before reaching here.
@@ -2690,47 +2624,47 @@ func (m wizardModel) viewDoneSummary() string {
 		switch {
 		case m.openAIAuthErr != nil:
 			b.WriteString("\n  ")
-			b.WriteString(styleErr.Render("openai-auth sign-in failed: " + m.openAIAuthErr.Error()))
+			b.WriteString(m.styles.err.Render("openai-auth sign-in failed: " + m.openAIAuthErr.Error()))
 			b.WriteString("\n  ")
-			b.WriteString(styleHint.Render("The openai-auth profile was rolled back from "))
-			b.WriteString(stylePathHL.Render(m.outcome.ConfigPath))
-			b.WriteString(styleHint.Render(" — re-run "))
-			b.WriteString(styleSelected.Render("yottacode setup"))
-			b.WriteString(styleHint.Render(" to retry."))
+			b.WriteString(m.styles.hint.Render("The openai-auth profile was rolled back from "))
+			b.WriteString(m.styles.path.Render(m.outcome.ConfigPath))
+			b.WriteString(m.styles.hint.Render(" — re-run "))
+			b.WriteString(m.styles.selected.Render("yottacode setup"))
+			b.WriteString(m.styles.hint.Render(" to retry."))
 			b.WriteString("\n")
 		case m.openAIAuthScanErr != nil:
 			b.WriteString("\n  ")
-			b.WriteString(styleOK.Render("✓"))
+			b.WriteString(m.styles.ok.Render("✓"))
 			b.WriteString(" ")
-			b.WriteString(styleHint.Render("signed in — token saved to "))
-			b.WriteString(stylePathHL.Render("~/.yottacode/auth/openai-auth.json"))
+			b.WriteString(m.styles.hint.Render("signed in — token saved to "))
+			b.WriteString(m.styles.path.Render("~/.yottacode/auth/openai-auth.json"))
 			b.WriteString("\n  ")
-			b.WriteString(styleErr.Render("⚠ model scan failed: " + m.openAIAuthScanErr.Error()))
+			b.WriteString(m.styles.err.Render("⚠ model scan failed: " + m.openAIAuthScanErr.Error()))
 			b.WriteString("\n  ")
-			b.WriteString(styleHint.Render("Re-run "))
-			b.WriteString(styleSelected.Render("yottacode openai-auth login"))
-			b.WriteString(styleHint.Render(" to retry; until then the picker shows no models."))
+			b.WriteString(m.styles.hint.Render("Re-run "))
+			b.WriteString(m.styles.selected.Render("yottacode openai-auth login"))
+			b.WriteString(m.styles.hint.Render(" to retry; until then the picker shows no models."))
 			b.WriteString("\n")
 		default:
 			b.WriteString("\n  ")
-			b.WriteString(styleOK.Render("✓"))
+			b.WriteString(m.styles.ok.Render("✓"))
 			b.WriteString(" ")
-			b.WriteString(styleHint.Render("openai-auth signed in — token saved to "))
-			b.WriteString(stylePathHL.Render("~/.yottacode/auth/openai-auth.json"))
+			b.WriteString(m.styles.hint.Render("openai-auth signed in — token saved to "))
+			b.WriteString(m.styles.path.Render("~/.yottacode/auth/openai-auth.json"))
 			b.WriteString("\n")
 			if len(m.openAIAuthModels) > 0 {
 				b.WriteString("  ")
-				b.WriteString(styleOK.Render("✓"))
+				b.WriteString(m.styles.ok.Render("✓"))
 				b.WriteString(" ")
-				b.WriteString(styleHint.Render(fmt.Sprintf("%d models available: ", len(m.openAIAuthModels))))
-				b.WriteString(styleSelected.Render(strings.Join(m.openAIAuthModels, ", ")))
+				b.WriteString(m.styles.hint.Render(fmt.Sprintf("%d models available: ", len(m.openAIAuthModels))))
+				b.WriteString(m.styles.selected.Render(strings.Join(m.openAIAuthModels, ", ")))
 				b.WriteString("\n")
 			}
 		}
 		break
 	}
 	b.WriteString("\n  Launch with: ")
-	b.WriteString(styleSelected.Render("yottacode"))
+	b.WriteString(m.styles.selected.Render("yottacode"))
 	b.WriteString("\n")
 	return b.String()
 }
@@ -2754,10 +2688,13 @@ func (m wizardModel) assemblePlan() Plan {
 		// ones become provider blocks in the plan. Without this filter
 		// the wizard would write empty/incomplete entries for every
 		// catalog row the user didn't touch.
-		if !in.configured {
+		if !in.hasAssistant() {
 			continue
 		}
 		entry := effectiveProviderEntry(in)
+		if entry.Kind == "ollama" && m.ollamaProbe.BaseURL != "" {
+			entry.BaseURL = strings.TrimSuffix(m.ollamaProbe.BaseURL, "/v1") + "/v1"
+		}
 		pp := PlanProvider{
 			Name:         entry.Name,
 			Kind:         entry.Kind,
@@ -2787,24 +2724,25 @@ func (m wizardModel) assemblePlan() Plan {
 		}
 		plan.Providers = append(plan.Providers, pp)
 	}
-	if len(choices) > 0 && m.activeCursor < len(choices) {
+	if m.activeCursor >= 0 && m.activeCursor < len(choices) {
 		plan.ActiveProvider = choices[m.activeCursor][0]
 		plan.ActiveModel = choices[m.activeCursor][1]
 	}
 	if m.routerEnabled {
 		plan.EnableRouter = true
 		plan.RouterPolicy = m.routerPolicy
-		for _, in := range m.inputs {
-			if in.configured && in.chosenModel != "" {
-				entry := effectiveProviderEntry(in)
-				plan.RouterCandList = append(plan.RouterCandList,
-					entry.Name+":"+in.chosenModel)
-			}
+		for _, choice := range choices {
+			plan.RouterCandList = append(plan.RouterCandList, choice[0]+":"+choice[1])
 		}
 	}
 	if m.embedChosenModel != "" {
 		plan.RetrievalStrategy = "auto"
 		plan.EmbeddingModel = m.embedChosenModel
+		plan.EmbeddingEndpoint = m.ollamaProbe.embeddingEndpoint()
+	} else if m.keepsRetrieval() {
+		plan.keepRetrievalOnReplace = m.opts.Force
+	} else {
+		plan.RetrievalStrategy = "bm25"
 	}
 	return plan
 }
@@ -2820,109 +2758,6 @@ func asyncTimer(_ time.Duration, _ tea.Msg) tea.Cmd {
 }
 
 var _ = asyncTimer
-
-// inputWidthFor maps the terminal's reported width to a textinput
-// Width that's comfortable to type into. Floor of 20 keeps the
-// input usable on very narrow terminals (without it, a 40-col
-// terminal would render a 1-2 char input box). Ceiling of 80
-// stops the input from stretching across an ultra-wide monitor —
-// API keys are short, URLs are mid-length; a textbox wider than
-// 80 looks misshapen and makes the layout feel sparse.
-//
-// The 8 deducted from terminalWidth covers the screen's leading
-// gutter ("  ") plus the input's own "> " prefix plus a small
-// trailing margin so cursor edge cases never push the cell off
-// screen. Returns the floor when terminalWidth is 0 (the very
-// first frame, before WindowSizeMsg lands).
-func inputWidthFor(terminalWidth int) int {
-	const min = 20
-	const max = 80
-	if terminalWidth <= 0 {
-		return 48
-	}
-	w := terminalWidth - 8
-	if w < min {
-		return min
-	}
-	if w > max {
-		return max
-	}
-	return w
-}
-
-// previewWidthFor mirrors inputWidthFor but for the review-screen
-// TOML preview. The preview lives inside an indented gutter, so the
-// usable width is the terminal width minus the indent (4 chars).
-// We cap at 100 for readability — TOML lines longer than that are
-// almost always a base URL or a key=value with a very long string,
-// neither of which gets clearer past 100 columns.
-func previewWidthFor(terminalWidth int) int {
-	const min = 30
-	const max = 100
-	if terminalWidth <= 0 {
-		return 80
-	}
-	w := terminalWidth - 6 // 4-char indent + 2-char margin
-	if w < min {
-		return min
-	}
-	if w > max {
-		return max
-	}
-	return w
-}
-
-// renderRowBar wraps plain content in the green option-selected bar
-// at full row width (minus the 2-char left gutter). Mirrors the chat
-// TUI's slash palette: the whole row gets painted, not just the
-// label. Content must be plain text — inline ANSI escapes inside
-// would reset the bar's background. Truncates content to fit.
-func (m wizardModel) renderRowBar(content string) string {
-	barW := lineWidthFor(m.width) - 2
-	if barW < 4 {
-		barW = 4
-	}
-	return "  " + styleOptionSelected.Width(barW).Render(truncate(content, barW))
-}
-
-// lineWidthFor returns the budget for one rendered line in the
-// wizard body. Body lines sit under the standard "  " left gutter
-// the chrome adds, with a 2-char right margin for safety against
-// off-by-one terminals. Floor of 30 keeps lines from clipping to
-// near-illegible widths on extremely narrow terminals; ceiling of
-// 110 prevents the wizard from feeling sparse on ultra-wide
-// screens. Returns the historic 76 default when terminalWidth is
-// 0 (pre-WindowSizeMsg first paint).
-func lineWidthFor(terminalWidth int) int {
-	const min = 30
-	const max = 110
-	if terminalWidth <= 0 {
-		return 76
-	}
-	w := terminalWidth - 4 // 2-char left gutter + 2-char right margin
-	if w < min {
-		return min
-	}
-	if w > max {
-		return max
-	}
-	return w
-}
-
-// truncate cuts s to width runes, appending "…" when the cut
-// happened. Used to keep the review preview from overflowing on
-// narrow terminals — a wrapped line would smear the section
-// alignment we render with fixed-width labels.
-func truncate(s string, width int) string {
-	if width <= 1 {
-		return ""
-	}
-	runes := []rune(s)
-	if len(runes) <= width {
-		return s
-	}
-	return string(runes[:width-1]) + "…"
-}
 
 // wrapURL splits a URL into terminal-width lines without changing its bytes.
 // Keeping the original URL intact is important because terminal selection is

@@ -3,6 +3,9 @@ package wizard
 import (
 	"bytes"
 	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -220,5 +223,114 @@ func TestRunMutualExclusion(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "mutually exclusive") {
 		t.Errorf("expected mutual-exclusion error, got %v", err)
+	}
+}
+
+func TestNonInteractiveOllamaAssistantDoesNotEnableEmbeddings(t *testing.T) {
+	for _, entry := range Catalog {
+		if entry.APIKeyEnv != "" {
+			t.Setenv(entry.APIKeyEnv, "")
+		}
+	}
+	for _, tc := range []struct {
+		name, tags string
+		opts       Options
+		cloudKey   bool
+		wantModel  string
+		wantError  string
+	}{
+		{"default prefers chat", `{"name":"llama3.1:8b"}`, Options{Providers: []string{"ollama"}}, false, "llama3.1:8b", ""},
+		{"auto prefers chat", `{"name":"llama3.1:8b"}`, Options{FromEnv: true}, false, "llama3.1:8b", ""},
+		{"auto no chat", "", Options{FromEnv: true}, false, "", "ollama pull llama3.1:8b"},
+		{"auto cloud with local search", "", Options{FromEnv: true, Active: "anthropic:claude-sonnet-4-6"}, true, "claude-sonnet-4-6", ""},
+		{"manual embedding rejected", `{"name":"llama3.1:8b"}`, Options{Providers: []string{"ollama"}, Active: "ollama:nomic-embed-text:v1.5"}, false, "", "embedding model for search"},
+		{"unknown chat tag", `{"name":"llama3.1:8b"}`, Options{Providers: []string{"ollama"}, Active: "ollama:invented:model"}, false, "", "not reported"},
+		{"manual chat tag", `{"name":"llama3.1:8b"}`, Options{Providers: []string{"ollama"}, Active: "ollama:llama3.1:8b"}, false, "llama3.1:8b", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.cloudKey {
+				t.Setenv("ANTHROPIC_API_KEY", "test")
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet || r.URL.Path != "/api/tags" {
+					t.Errorf("unexpected Ollama request: %s %s", r.Method, r.URL.Path)
+					http.NotFound(w, r)
+					return
+				}
+				fmt.Fprint(w, `{"models":[{"name":"nomic-embed-text:v1.5"}`)
+				if tc.tags != "" {
+					fmt.Fprint(w, ",", tc.tags)
+				}
+				fmt.Fprint(w, "]}")
+			}))
+			defer srv.Close()
+			t.Setenv("OLLAMA_HOST", srv.URL)
+			plan, err := buildPlanFromOptions(context.Background(), tc.opts)
+			if tc.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+					t.Fatalf("got %v, want error containing %q", err, tc.wantError)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if plan.ActiveModel != tc.wantModel || plan.RetrievalStrategy != "bm25" || plan.EmbeddingModel != "" || len(plan.Providers) != 1 {
+				t.Fatalf("unexpected plan: %+v", plan)
+			}
+			if !tc.cloudKey && (plan.Providers[0].DefaultModel != tc.wantModel || plan.Providers[0].BaseURL != srv.URL+"/v1") {
+				t.Fatalf("unexpected Ollama profile: %+v", plan.Providers[0])
+			}
+		})
+	}
+}
+
+func TestFlagSetupPreservesRetrievalAndUnselectedProfile(t *testing.T) {
+	for _, force := range []bool{false, true} {
+		t.Run(fmt.Sprintf("force=%t", force), func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "config.toml")
+			old := config.Default()
+			old.Retrieval.Strategy = "semantic"
+			old.Retrieval.EmbeddingModel = "all-minilm:custom"
+			old.Retrieval.EmbeddingEndpoint = "http://localhost:23456"
+			old.Retrieval.TopK = 3
+			old.Retrieval.SessionRecall.Auto = false
+			old.Providers = []config.Provider{{Name: "ollama", Kind: "ollama", BaseURL: "http://localhost:1/v1", DefaultModel: "old-chat"}}
+			if err := config.Save(old, path); err != nil {
+				t.Fatal(err)
+			}
+			var preview bytes.Buffer
+			opts := Options{ConfigPath: path, EnvPath: filepath.Join(dir, ".env"), Force: force, NonInteractive: true, Providers: []string{"openrouter"}, Active: "openrouter:example/model", Out: &preview}
+			t.Setenv("OPENROUTER_API_KEY", "fake-key")
+			t.Setenv("OLLAMA_HOST", "http://localhost:1")
+			opts.PrintOnly = true
+			if err := Run(context.Background(), opts); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(preview.String(), `strategy = "semantic"`) || !strings.Contains(preview.String(), `embedding_endpoint = "http://localhost:23456"`) {
+				t.Fatalf("preview does not show preserved retrieval:\n%s", &preview)
+			}
+			opts.PrintOnly = false
+			if err := Run(context.Background(), opts); err != nil {
+				t.Fatal(err)
+			}
+			got, err := config.Load(path)
+			if err != nil || got.Retrieval != old.Retrieval {
+				t.Fatalf("retrieval changed: %+v (%v)", got.Retrieval, err)
+			}
+			found := false
+			for _, p := range got.Providers {
+				if p.Name == "ollama" {
+					found = true
+					if p.BaseURL != old.Providers[0].BaseURL || p.DefaultModel != old.Providers[0].DefaultModel {
+						t.Fatalf("untouched Ollama profile changed: %+v", p)
+					}
+				}
+			}
+			if found == force {
+				t.Fatalf("Ollama preserved = %t; force = %t", found, force)
+			}
+		})
 	}
 }

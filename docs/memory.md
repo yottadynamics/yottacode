@@ -476,25 +476,31 @@ results.
 
 #### Advanced semantic memory setup
 
-The setup wizard detects whether Ollama is reachable. When it is missing or not running, the wizard explains that Ollama enables local semantic memory and offers an explicit install step before the embedding-model choice. After installation it verifies that the Ollama service is reachable; if the service did not start, it tells the user to run `ollama serve` and rerun setup rather than attempting an unreliable automatic service start.
+Keyword memory search works by default without Ollama. In the setup wizard,
+**Semantic memory search (optional)** adds matching by meaning with a local embedding
+model without changing your assistant. Skip is preselected: it leaves a fresh
+setup on keyword search and preserves existing memory-search settings on reruns.
+Setup defers new semantic configuration when Ollama is remote, unreachable,
+or unverified. Start [Ollama](https://ollama.com) locally and run `/setup` to opt in.
+You can select an installed model or explicitly choose a download. Before setup
+allows embeddings, it shows the destination and asks for consent: prompts and
+memory notes can be sent to Ollama, and automatic session recall can send past
+conversations for indexing. Setup saves the approved origin as
+`retrieval.embedding_endpoint`, so a later `OLLAMA_HOST` does not silently change it.
+Restart after changing embeddings in `/setup`, then run `/memory reindex` to
+index your existing notes.
 
-On Linux, the wizard offers the official installer:
+Flag-driven setup never enables embeddings. It starts a fresh config with BM25
+and preserves existing retrieval settings on rerun, including with `--force`
+when the old config is valid.
 
-```sh
-curl -fsSL https://ollama.com/install.sh | sh
-```
+For manual or older configurations, an unset `retrieval.embedding_endpoint`
+follows `OLLAMA_HOST` (default: `http://localhost:11434`). Before setting
+`retrieval.strategy` to `"auto"` or `"semantic"`, make sure you trust that endpoint
+with the text described above. Set `retrieval.embedding_model` to an installed
+embedding model and restart yottacode.
 
-On macOS it uses `brew install ollama` when Homebrew is available, otherwise it offers the official installer. The exact command is shown before execution. The installer is run with the terminal attached, so `sudo` can prompt the user directly for their password; yottacode never reads, stores, or passes that password. Installation and downloading the memory model are separate approvals. Declining or failing installation leaves keyword/BM25 memory available and the manual Ollama instructions visible.
-
-
-1. Install [Ollama](https://ollama.com) if you haven't already
-2. Pull a small embedding model:
-   ```
-   ollama pull nomic-embed-text
-   ```
-3. Restart yottacode — semantic retrieval activates automatically
-
-At session start yottacode runs a short (~800ms) probe against the Ollama
+With `auto` or `semantic`, yottacode runs a short (~800ms) startup probe against the Ollama
 server (`/api/tags`) that distinguishes three states: server unreachable
 (stay on BM25, silent), server reachable but the configured model missing
 (stay on BM25 and print a one-line `[memory] embedding model … not
@@ -503,7 +509,7 @@ installed — run: ollama pull …` notice), and model present (resolve `auto`
 embedding timeout so a missing model surfaces a targeted hint instead of
 silently degrading.
 
-`nomic-embed-text` runs entirely on CPU — no GPU required. The model is small (~270MB) and fast, and it runs locally so no data leaves your machine. Once installed, every `memory_save` generates a vector sidecar alongside the memory file. To generate vectors for existing memories, use `/memory` → **Reindex embeddings** or:
+`nomic-embed-text` runs entirely on CPU — no GPU required. The model is small (~270MB) and fast, and when Ollama is running locally no embedding text needs to leave your machine. Once installed, every `memory_save` generates a vector sidecar alongside the memory file. To generate vectors for existing memories, use `/memory` → **Reindex embeddings** or:
 
 ```
 yottacode memory reindex

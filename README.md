@@ -46,23 +46,25 @@ Or with Homebrew:
 brew install yottadynamics/yottacode/yottacode
 ```
 
-Run setup once:
+Run `yottacode setup` to configure an assistant model. If you used the script, copy the setup command it prints: it uses the installed binary's full path, so it works immediately even if `yottacode` is not on `PATH`. For the default install, that command is:
 
 ```bash
-yottacode setup
+"$HOME/.yottacode/bin/yottacode" setup
 ```
 
-Open a repository and try a read-only first task:
+If setup or your first session fails, run `yottacode doctor` (or use the same full path with `doctor`), fix the reported issue, and rerun setup.
+
+After setup, open a repository and launch in plan mode. If you're still off `PATH`, use the installed binary's full path here too:
 
 ```bash
 cd your-repo
-yottacode
+yottacode --permission-mode plan
 ```
 
 Then ask:
 
 ```text
-Review this repo, identify one low-risk improvement, and show me a plan before editing.
+Summarize this repository and point me to its main entry points and tests. Do not edit files or run commands.
 ```
 
 <details><summary><b>Prefer local models?</b></summary>
@@ -73,6 +75,8 @@ Start with Ollama if you want to try yottacode without API keys:
 ollama pull qwen2.5-coder   # or llama3.1 / deepseek-coder-v2
 yottacode setup
 ```
+
+Choose a chat or coding model for the assistant. Keyword memory search works by default without Ollama. The **Semantic memory search (optional)** step adds matching by meaning with a local embedding model, without changing the assistant. **Skip for now** is preselected and keeps existing memory-search settings. Setup offers semantic search only for a verified loopback Ollama endpoint, after confirming what text will be sent there. If Ollama is unreachable or remote, setup skips new semantic configuration. To opt in later, start Ollama locally and run `/setup` in the TUI.
 
 Watch the Ollama setup walkthrough: [Get started with yottacode and Ollama](https://www.youtube.com/watch?v=BRLFqMnvVPk).
 

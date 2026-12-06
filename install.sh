@@ -23,8 +23,6 @@ set -euo pipefail
 REPO="yottadynamics/yottacode"
 BIN_NAME="yottacode"
 DEFAULT_INSTALL_DIR="${HOME}/.yottacode/bin"
-# shellcheck disable=SC2016  # literal $HOME shown to the user in messages
-PATH_BIN_DIR='$HOME/.yottacode/bin'
 TOTAL_STEPS=5
 
 NO_MODIFY_RC=0
@@ -43,6 +41,10 @@ for arg in "$@"; do
 done
 
 INSTALL_DIR="${INSTALL_DIR:-$DEFAULT_INSTALL_DIR}"
+case "$INSTALL_DIR" in
+  /*) ;;
+  *) INSTALL_DIR="$PWD/$INSTALL_DIR" ;;
+esac
 VERSION="${VERSION:-latest}"
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -139,7 +141,7 @@ fetch() {
   elif command -v wget >/dev/null 2>&1; then
     wget -q -O "$out" "$url"
   else
-    fail "neither curl nor wget is installed"
+    fail "neither curl nor wget is installed; install one and retry"
   fi
 }
 
@@ -149,7 +151,7 @@ sha256_of() {
   elif command -v shasum >/dev/null 2>&1; then
     shasum -a 256 "$1" | awk '{print $1}'
   else
-    fail "no sha256 utility found (need sha256sum or shasum)"
+    fail "no SHA-256 utility found; install sha256sum or shasum and retry"
   fi
 }
 
@@ -157,20 +159,26 @@ sha256_of() {
 # Concurrent-install guard + cleanup
 # ─────────────────────────────────────────────────────────────────────────────
 LOCK_DIR="${HOME}/.yottacode/cache/install.lock"
-mkdir -p "$(dirname "$LOCK_DIR")" >/dev/null 2>&1 || true
+mkdir -p "$(dirname "$LOCK_DIR")" || fail "cannot create installer cache; check permissions under $HOME/.yottacode"
 if ! mkdir "$LOCK_DIR" 2>/dev/null; then
-  fail "another yottacode install is in progress (lock: $LOCK_DIR — remove if stale)"
+  if [ -d "$LOCK_DIR" ]; then
+    fail "another yottacode install is in progress; wait for it to finish. If no installer is running, remove the stale lock at $LOCK_DIR and retry"
+  fi
+  fail "cannot create install lock at $LOCK_DIR; check permissions and retry"
 fi
 
-TMPDIR_INSTALL=$(mktemp -d 2>/dev/null || mktemp -d -t yottacode)
-
+TMPDIR_INSTALL=""
 cleanup() {
   local ec=$?
   rmdir "$LOCK_DIR" 2>/dev/null || true
-  rm -rf "$TMPDIR_INSTALL" 2>/dev/null || true
+  if [ -n "$TMPDIR_INSTALL" ]; then rm -rf "$TMPDIR_INSTALL" 2>/dev/null || true; fi
   return "$ec"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+TMPDIR_INSTALL=$(mktemp -d 2>/dev/null || mktemp -d -t yottacode) \
+  || fail "cannot create a temporary directory; check TMPDIR is writable and retry"
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Steps — each draws its starting footer, does work, erases footer, prints
@@ -196,15 +204,16 @@ detect_platform() {
   ok "platform" "${B}${os}/${arch}${N}"
 }
 
+RELEASES_URL="https://github.com/$REPO/releases"
+
 resolve_version() {
   draw_footer 20 2 "Resolving release version"
   if [ "$VERSION" = "latest" ] || [ -z "$VERSION" ]; then
     local tag_file="$TMPDIR_INSTALL/tag.json"
     fetch "https://api.github.com/repos/$REPO/releases/latest" "$tag_file" \
-      || fail "could not reach api.github.com (set VERSION=<pin> to skip)"
-    VERSION=$(grep -E '"tag_name"' "$tag_file" | head -n1 \
-              | sed -E 's/.*"tag_name": *"v?([^"]+)".*/\1/')
-    [ -n "$VERSION" ] || fail "could not parse latest release tag from GitHub response"
+      || fail "could not fetch the latest release; check GitHub access or choose a tag from $RELEASES_URL and rerun with VERSION set"
+    VERSION=$(sed -nE 's/.*"tag_name"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p' "$tag_file" | head -n1) || VERSION=""
+    [ -n "$VERSION" ] || fail "could not parse the latest release tag; choose a tag from $RELEASES_URL and rerun with VERSION set"
   fi
   VERSION=${VERSION#v}
   erase_footer
@@ -216,10 +225,10 @@ download() {
   ARCHIVE="${BIN_NAME}_${VERSION}_${OS}_${ARCH}.tar.gz"
   ARCHIVE_PATH="$TMPDIR_INSTALL/$ARCHIVE"
   SUMS_PATH="$TMPDIR_INSTALL/SHA256SUMS"
-  local base="https://github.com/$REPO/releases/download/v${VERSION}"
-  fetch "$base/$ARCHIVE" "$ARCHIVE_PATH" || fail "download failed: $base/$ARCHIVE"
+  local base="$RELEASES_URL/download/v${VERSION}"
+  fetch "$base/$ARCHIVE" "$ARCHIVE_PATH" || fail "download failed: $base/$ARCHIVE — check GitHub access and that this release has a ${OS}/${ARCH} archive, then retry"
   fetch "$base/SHA256SUMS" "$SUMS_PATH" \
-    || fail "could not download SHA256SUMS — refusing to install unverified binary"
+    || fail "could not download $base/SHA256SUMS — refusing to install an unverified binary. Check GitHub access or choose a release with published checksums and retry"
   local size
   size=$(du -h "$ARCHIVE_PATH" 2>/dev/null | awk '{print $1}')
   erase_footer
@@ -229,11 +238,11 @@ download() {
 verify() {
   draw_footer 60 4 "Verifying checksum"
   local expected actual
-  expected=$(grep -E " ${ARCHIVE}\$" "$SUMS_PATH" | awk '{print $1}')
-  [ -n "$expected" ] || fail "no SHA256SUMS entry for $ARCHIVE"
+  expected=$(awk -v archive="$ARCHIVE" '$2 == archive {print $1; exit}' "$SUMS_PATH")
+  [ -n "$expected" ] || fail "no SHA256SUMS entry for $ARCHIVE — choose a release with a matching checksum and retry"
   actual=$(sha256_of "$ARCHIVE_PATH")
   if [ "$expected" != "$actual" ]; then
-    fail "checksum mismatch for $ARCHIVE (expected $expected, got $actual)"
+    fail "checksum mismatch for $ARCHIVE (expected $expected, got $actual) — retry the download; do not install if it still fails verification"
   fi
   erase_footer
   ok "sha256" "${D}${actual:0:8}…${N}"
@@ -241,13 +250,14 @@ verify() {
 
 install_bin() {
   draw_footer 80 5 "Installing ${BIN_NAME} ${VERSION}"
-  mkdir -p "${INSTALL_DIR}"
+  mkdir -p "${INSTALL_DIR}" \
+    || fail "cannot create $INSTALL_DIR; choose a writable INSTALL_DIR and retry"
   chmod 0700 "$INSTALL_DIR" 2>/dev/null || true
-  (cd "$TMPDIR_INSTALL" && tar -xzf "$ARCHIVE") || fail "tar extract failed"
+  (cd "$TMPDIR_INSTALL" && tar -xzf "$ARCHIVE") || fail "tar extract failed for $ARCHIVE; check free disk space and rerun the installer"
   local extracted="$TMPDIR_INSTALL/${BIN_NAME}"
   [ -f "$extracted" ] || fail "archive missing '${BIN_NAME}' binary"
   install -m 0755 "$extracted" "$INSTALL_DIR/$BIN_NAME" \
-    || fail "install -m 0755 failed (check $INSTALL_DIR is writable)"
+    || fail "could not install $INSTALL_DIR/$BIN_NAME; check permissions and free disk space, or choose a writable INSTALL_DIR and retry"
   erase_footer
   ok "binary" "${B}${INSTALL_DIR}/${BIN_NAME}${N}"
 
@@ -255,9 +265,8 @@ install_bin() {
     local existing
     existing="$(command -v "${BIN_NAME}")"
     if [ "${existing}" != "${INSTALL_DIR}/${BIN_NAME}" ]; then
-      warn   "an older ${BIN_NAME} shadows this install"
-      detail "found at: ${existing}"
-      detail "remove with: ${B}sudo rm ${existing}${N}"
+      warn   "another ${BIN_NAME} is on PATH at ${existing}"
+      detail "Use the commands below to run the binary just installed."
     fi
   fi
 }
@@ -269,7 +278,18 @@ PATH_STATUS=""
 RC_FILE=""
 SHELL_NAME=""
 
+# Single-quoted paths work in bash, zsh, sh and fish. Fish also interprets
+# backslashes before another backslash or apostrophe inside single quotes.
+quote_path() {
+  local path=$1
+  if [ "$SHELL_NAME" = fish ]; then
+    path=${path//\\/\\\\}
+  fi
+  printf "'%s'" "${path//\'/\'\\\'\'}"
+}
+
 wire_path() {
+  SHELL_NAME=$(basename "${SHELL:-/bin/sh}")
   case ":$PATH:" in
     *":$INSTALL_DIR:"*) PATH_STATUS="on_path"; return ;;
   esac
@@ -278,7 +298,6 @@ wire_path() {
     return
   fi
 
-  SHELL_NAME=$(basename "${SHELL:-/bin/sh}")
   case "$SHELL_NAME" in
     zsh)  RC_FILE="${ZDOTDIR:-$HOME}/.zshrc" ;;
     bash) if [ "${OS:-linux}" = darwin ]; then RC_FILE="$HOME/.bash_profile"
@@ -292,19 +311,26 @@ wire_path() {
     return
   fi
 
-  mkdir -p "$(dirname "$RC_FILE")"
-  [ -f "$RC_FILE" ] && cp "$RC_FILE" "$RC_FILE.yottacode-backup-$(date +%Y%m%d%H%M%S)"
-  {
-    printf '\n# >>> yottacode >>>\n'
-    if [ "$SHELL_NAME" = fish ]; then
-      # shellcheck disable=SC2016  # literal $HOME goes into the rc file
-      printf 'fish_add_path -p "$HOME/.yottacode/bin"\n'
-    else
-      # shellcheck disable=SC2016  # literal $HOME / $PATH go into the rc file
-      printf 'export PATH="$HOME/.yottacode/bin:$PATH"\n'
-    fi
-    printf '# <<< yottacode <<<\n'
-  } >> "$RC_FILE"
+  PATH_STATUS="rc_failed"
+  mkdir -p "$(dirname "$RC_FILE")" || return 0
+  if [ -f "$RC_FILE" ]; then
+    cp "$RC_FILE" "$RC_FILE.yottacode-backup-$(date +%Y%m%d%H%M%S)" || return 0
+  fi
+  local path_entry
+  if [ "$INSTALL_DIR" = "$DEFAULT_INSTALL_DIR" ]; then
+    # shellcheck disable=SC2016  # expand $HOME when the shell reads the rc file
+    path_entry='"$HOME/.yottacode/bin"'
+  else
+    path_entry=$(quote_path "$INSTALL_DIR")
+  fi
+  if [ "$SHELL_NAME" = fish ]; then
+    printf '\n# >>> yottacode >>>\nfish_add_path -p %s\n# <<< yottacode <<<\n' \
+      "$path_entry" >> "$RC_FILE" || return 0
+  else
+    # shellcheck disable=SC2016  # expand $PATH when the shell reads the rc file
+    printf '\n# >>> yottacode >>>\nexport PATH=%s:"$PATH"\n# <<< yottacode <<<\n' \
+      "$path_entry" >> "$RC_FILE" || return 0
+  fi
   PATH_STATUS="added"
 }
 
@@ -313,25 +339,30 @@ summary() {
   printf '  %sLocation%s  %s\n' "$D" "$N" "${INSTALL_DIR}/${BIN_NAME}"
   case "$PATH_STATUS" in
     on_path)
-      printf '  %sPATH%s      already on PATH\n' "$D" "$N" ;;
+      printf '  %sPATH%s      install directory is on PATH\n' "$D" "$N" ;;
     already_configured)
-      printf '  %sPATH%s      rc already configured (%s)\n' "$D" "$N" "$RC_FILE" ;;
+      printf '  %sPATH%s      existing entry in %s; check that it points to %s\n' \
+        "$D" "$N" "$RC_FILE" "$INSTALL_DIR" ;;
     added)
-      printf '  %sPATH%s      added to %s%s%s (backup saved)\n' \
-        "$D" "$N" "$C" "$RC_FILE" "$N" ;;
-    skipped|*)
-      printf '  %sPATH%s      add %s%s%s to your shell rc\n' \
-        "$D" "$N" "$C" "$PATH_BIN_DIR" "$N" ;;
+      printf '  %sPATH%s      added to %s; open a new terminal to pick up the change\n' \
+        "$D" "$N" "$RC_FILE" ;;
+    rc_failed)
+      warn "could not update $RC_FILE; add $INSTALL_DIR to PATH manually if desired" ;;
+    skipped)
+      printf '  %sPATH%s      unchanged; add %s to PATH if desired\n' \
+        "$D" "$N" "$INSTALL_DIR" ;;
   esac
-  case "$PATH_STATUS" in
-    added|already_configured)
-      printf '  %sRun%s %ssource %s%s, then %s%s%s.\n' \
-        "$D" "$N" "$B" "$RC_FILE" "$N" "$B" "$BIN_NAME" "$N" ;;
-    on_path)
-      printf '  %sRun%s %s%s%s to get started.\n' "$D" "$N" "$B" "$BIN_NAME" "$N" ;;
-    *)
-      printf '  %sThen run%s %s%s%s.\n' "$D" "$N" "$B" "$BIN_NAME" "$N" ;;
-  esac
+
+  local bin_command
+  bin_command=$(quote_path "$INSTALL_DIR/$BIN_NAME")
+  printf '\n  %s1. Configure an assistant model in your terminal (no PATH changes needed):%s\n' "$B" "$N"
+  printf '     %s setup\n' "$bin_command"
+  printf '     If setup or the first session fails, check provider credentials, endpoint, and model with:\n'
+  printf '     %s doctor\n' "$bin_command"
+  printf '     Fix the reported issue and rerun setup.\n'
+  printf '\n  %s2. After setup, open a repository and start in read-only plan mode:%s\n' "$B" "$N"
+  printf '     %s --permission-mode plan\n' "$bin_command"
+  printf '     Ask: "Summarize this repository and point me to its main entry points and tests. Do not edit files or run commands."\n'
 }
 
 # ─────────────────────────────────────────────────────────────────────────────
