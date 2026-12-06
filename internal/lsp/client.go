@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/yottadynamics/yottacode/internal/hostgocache"
 	"github.com/yottadynamics/yottacode/internal/syncutil"
 )
 
@@ -230,7 +230,11 @@ func NewClient(ctx context.Context, lang Language, root string) (*Client, error)
 	configureProcessGroup(cmd)
 	cmd.Dir = root
 	if lang.ID == "go" {
-		cmd.Env = safeGoServerEnvironment(os.Environ(), root)
+		var err error
+		cmd.Env, err = safeGoServerEnvironment(startCtx, os.Environ(), root)
+		if err != nil {
+			return nil, fmt.Errorf("%w: prepare Go environment: %w", ErrServerStartFailed, err)
+		}
 	}
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -1117,36 +1121,28 @@ func (c *Client) stderrSuffix() string {
 	return "; stderr=" + strconv.Quote(c.stderr.String())
 }
 
-func safeGoServerEnvironment(base []string, root string) []string {
-	// Keep workspace temp/build state separate, but share the content-addressed
-	// module cache across workspaces. HOME and XDG configuration remain intact so
-	// private module credentials and the user's ordinary Go configuration work.
-	sum := sha256.Sum256([]byte(filepath.Clean(root)))
-	baseScratch := filepath.Join(string(filepath.Separator), "var", "tmp", fmt.Sprintf("yottacode-%d", os.Getuid()), "lsp")
-	workspaceScratch := filepath.Join(baseScratch, fmt.Sprintf("workspace-%x", sum[:8]))
-	values := map[string]string{
-		"TMPDIR": filepath.Join(workspaceScratch, "tmp"), "GOTMPDIR": filepath.Join(workspaceScratch, "tmp"),
-		"GOCACHE": filepath.Join(workspaceScratch, "go-cache"), "GOMODCACHE": filepath.Join(baseScratch, "go-modcache"), "GOTELEMETRY": "off",
+func safeGoServerEnvironment(ctx context.Context, base []string, root string) ([]string, error) {
+	layout, err := hostgocache.Resolve(ctx, root)
+	if err != nil {
+		return nil, err
 	}
-	for _, path := range []string{baseScratch, workspaceScratch, values["TMPDIR"], values["GOCACHE"], values["GOMODCACHE"]} {
-		_ = os.MkdirAll(path, 0o700)
-		_ = os.Chmod(path, 0o700)
+	if err := layout.Prepare(); err != nil {
+		return nil, err
 	}
-	out := make([]string, 0, len(base)+len(values))
+	overrides := layout.Environment()
+	keys := make(map[string]bool, len(overrides))
+	for _, item := range overrides {
+		key, _, _ := strings.Cut(item, "=")
+		keys[key] = true
+	}
+	out := make([]string, 0, len(base)+len(overrides))
 	for _, item := range base {
-		key, _, ok := strings.Cut(item, "=")
-		if !ok {
-			out = append(out, item)
-			continue
-		}
-		if _, replace := values[key]; !replace {
+		key, _, _ := strings.Cut(item, "=")
+		if !keys[key] {
 			out = append(out, item)
 		}
 	}
-	for _, key := range []string{"TMPDIR", "GOTMPDIR", "GOCACHE", "GOMODCACHE", "GOTELEMETRY"} {
-		out = append(out, key+"="+values[key])
-	}
-	return out
+	return append(out, overrides...), nil
 }
 
 func pathToURI(path string) string {

@@ -107,6 +107,10 @@ type shellJob struct {
 // configured with, so a job is isolated exactly like a foreground command. The
 // job runs on a session-scoped context, never the caller's.
 func (m *ShellJobs) Start(sb Sandbox, command, cwd string, notify bool) (*shellJob, error) {
+	return m.start(sb, command, cwd, notify, nil)
+}
+
+func (m *ShellJobs) start(sb Sandbox, command, cwd string, notify bool, cleanup func()) (*shellJob, error) {
 	if !m.Available() {
 		return nil, ErrShellJobsUnavailable
 	}
@@ -181,12 +185,12 @@ func (m *ShellJobs) Start(sb Sandbox, command, cwd string, notify bool) (*shellJ
 	m.agent.Tasks.Add(task)
 	m.agent.Tasks.AttachCancel(id, cancel)
 
-	go m.watch(job, cmd, ctx)
+	go m.watch(job, cmd, ctx, cleanup)
 	return job, nil
 }
 
 // watch reaps the job and publishes its terminal state exactly once.
-func (m *ShellJobs) watch(job *shellJob, cmd *exec.Cmd, ctx context.Context) {
+func (m *ShellJobs) watch(job *shellJob, cmd *exec.Cmd, ctx context.Context, cleanup func()) {
 	defer job.cancel()
 	var waitErr error
 	// A bare detached goroutine has no parent frame: a panic would take down the
@@ -197,6 +201,9 @@ func (m *ShellJobs) watch(job *shellJob, cmd *exec.Cmd, ctx context.Context) {
 		}
 	}()
 	waitErr = cmd.Wait()
+	if cleanup != nil {
+		cleanup()
+	}
 
 	exit := -1
 	if cmd.ProcessState != nil {

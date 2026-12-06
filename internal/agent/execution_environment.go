@@ -8,11 +8,9 @@ import (
 	"github.com/yottadynamics/yottacode/internal/sandboxcache"
 )
 
-// executionEnvironment is the single policy used by command tools: HOME,
-// XDG, and temporary state are always redirected to yottacode-owned paths
-// outside the workspace. Go-specific paths follow the same rule and telemetry
-// is disabled. Sandboxes use /var/tmp (never their noexec /tmp or repo-local
-// caches); host commands use a workspace-safe host scratch root.
+// executionEnvironment holds sandbox paths and the scratch paths used to
+// repair workspace-local HOME/XDG for ordinary host shell commands. Detected
+// host Go commands use the separate policy in host_go_command.go.
 type executionEnvironment struct {
 	home, tmp                    string
 	xdgCache, xdgConfig, xdgData string
@@ -38,23 +36,11 @@ func commandEnvironment(root string, sandboxed, withGo bool) (executionEnvironme
 	}
 	if withGo {
 		e.goTmp = e.tmp
-		if sandboxed {
-			cacheRoot, cacheErr := sandboxcache.GoHostCacheDirForWorkspace(root)
-			if cacheErr != nil {
-				return executionEnvironment{}, cacheErr
-			}
-			e.goCache, e.goModCache = filepath.Join(cacheRoot, "cache"), filepath.Join(cacheRoot, "modcache")
-		} else {
-			goRoot, cacheErr := sandboxcache.HostGoScratchDir(root)
-			if cacheErr != nil {
-				return executionEnvironment{}, cacheErr
-			}
-			e.home = goRoot
-			e.tmp, e.goTmp = filepath.Join(goRoot, "tmp"), filepath.Join(goRoot, "tmp")
-			e.xdgCache, e.xdgConfig = filepath.Join(goRoot, "xdg-cache"), filepath.Join(goRoot, "xdg-config")
-			e.xdgData, e.xdgState = filepath.Join(goRoot, "xdg-data"), filepath.Join(goRoot, "xdg-state")
-			e.goCache, e.goModCache = filepath.Join(goRoot, "cache"), filepath.Join(goRoot, "modcache")
+		cacheRoot, err := sandboxcache.GoHostCacheDirForWorkspace(root)
+		if err != nil {
+			return executionEnvironment{}, err
 		}
+		e.goCache, e.goModCache = filepath.Join(cacheRoot, "cache"), filepath.Join(cacheRoot, "modcache")
 	}
 	return e, nil
 }

@@ -718,9 +718,12 @@ func (t *RunTestsTool) Execute(ctx context.Context, argsJSON string) (string, er
 		return "", fmt.Errorf("run_tests: %w", err)
 	}
 	sandbox := t.sandbox()
-	runCommand, err := t.prepareRunTestsCommand(command, sandbox, root)
+	runCommand, cleanup, err := t.prepareRunTestsCommand(ctx, command, sandbox, root)
 	if err != nil {
 		return "", fmt.Errorf("run_tests: %w", err)
+	}
+	if cleanup != nil {
+		defer cleanup()
 	}
 	cmd := sandbox.Command(ctx, runCommand, root)
 	var stdout, stderr bytes.Buffer
@@ -821,16 +824,16 @@ func (t *RunTestsTool) resolveRunTestsRoot(path string) (string, error) {
 	return root, nil
 }
 
-func (t *RunTestsTool) prepareRunTestsCommand(command string, sandbox Sandbox, root string) (string, error) {
-	withGo := runTestsCommandUsesGo(command) || sandbox.Label() != (HostSandbox{}).Label()
-	if !withGo && sandbox.Label() == (HostSandbox{}).Label() {
-		return command, nil
+func (t *RunTestsTool) prepareRunTestsCommand(ctx context.Context, command string, sandbox Sandbox, root string) (string, func(), error) {
+	if sandbox.Label() == (HostSandbox{}).Label() {
+		wrapped, _, cleanup, err := prepareHostGoCommand(ctx, command, root)
+		return wrapped, cleanup, err
 	}
-	env, err := commandEnvironment(root, sandbox.Label() != (HostSandbox{}).Label(), withGo)
+	env, err := commandEnvironment(root, true, true)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
-	return env.wrap(command, withGo), nil
+	return env.wrap(command, true), nil, nil
 }
 
 // goSegmentRE detects command segments that invoke Go directly, including common

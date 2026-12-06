@@ -13,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/yottadynamics/yottacode/internal/hostgocache"
 )
 
 func TestClientInitializeSendsLanguageInitializationOptions(t *testing.T) {
@@ -404,51 +406,42 @@ func TestClientReadMessageContextCancelsAndKillsProcess(t *testing.T) {
 	}
 }
 
-func TestSafeGoServerEnvironmentPreservesUnrelatedConfig(t *testing.T) {
+func TestSafeGoServerEnvironmentUsesHostLayout(t *testing.T) {
 	root := t.TempDir()
-	home := filepath.Join(t.TempDir(), "home")
-	xdgConfig := filepath.Join(t.TempDir(), "config")
-	env := safeGoServerEnvironment([]string{"PATH=/custom/bin", "HTTP_PROXY=http://proxy", "HOME=" + home, "XDG_CONFIG_HOME=" + xdgConfig}, root)
+	t.Setenv("HOME", t.TempDir())
+	layout, err := hostgocache.Resolve(t.Context(), root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env, err := safeGoServerEnvironment(t.Context(), []string{
+		"PATH=/custom/bin", "HTTP_PROXY=http://proxy", "HOME=" + root,
+		"XDG_CONFIG_HOME=" + filepath.Join(root, ".config"), "GOMODCACHE=" + filepath.Join(root, "mod"),
+		"GOENV=/inherited/go-env", "GOCACHEPROG=inherited", "GOPLSCACHE=/inherited/gopls",
+	}, root)
+	if err != nil {
+		t.Fatal(err)
+	}
 	values := map[string]string{}
 	for _, item := range env {
-		key, value, ok := strings.Cut(item, "=")
-		if ok {
-			values[key] = value
+		key, value, _ := strings.Cut(item, "=")
+		if _, exists := values[key]; exists {
+			t.Fatalf("duplicate environment variable %s", key)
 		}
+		values[key] = value
 	}
 	if values["PATH"] != "/custom/bin" || values["HTTP_PROXY"] != "http://proxy" {
 		t.Fatalf("unrelated environment suppressed: %v", values)
 	}
-	if values["HOME"] != home || values["XDG_CONFIG_HOME"] != xdgConfig {
-		t.Fatalf("user config discovery was replaced: HOME=%q XDG_CONFIG_HOME=%q", values["HOME"], values["XDG_CONFIG_HOME"])
-	}
-	for _, key := range []string{"TMPDIR", "GOTMPDIR", "GOCACHE", "GOMODCACHE"} {
-		if values[key] == "" || strings.HasPrefix(filepath.Clean(values[key]), filepath.Clean(root)+string(filepath.Separator)) || values[key] == root {
-			t.Errorf("%s is not safely outside workspace: %q", key, values[key])
-		}
-		info, err := os.Stat(values[key])
-		if err != nil {
-			t.Errorf("%s: %v", key, err)
-		} else if info.Mode().Perm() != 0o700 {
-			t.Errorf("%s mode = %o, want 700", key, info.Mode().Perm())
+	for _, item := range layout.Environment() {
+		key, want, _ := strings.Cut(item, "=")
+		if values[key] != want {
+			t.Errorf("%s = %q, want %q", key, values[key], want)
 		}
 	}
-	if values["GOTELEMETRY"] != "off" {
-		t.Errorf("GOTELEMETRY = %q, want off", values["GOTELEMETRY"])
-	}
-	other := safeGoServerEnvironment(nil, filepath.Join(t.TempDir(), "other"))
-	otherValues := map[string]string{}
-	for _, item := range other {
-		key, value, ok := strings.Cut(item, "=")
-		if ok {
-			otherValues[key] = value
+	for _, dir := range []string{layout.Scratch, layout.BuildCache, layout.ModCache} {
+		if info, err := os.Stat(dir); err != nil || !info.IsDir() {
+			t.Errorf("Go environment not prepared at %s: %v", dir, err)
 		}
-	}
-	if otherValues["GOMODCACHE"] != values["GOMODCACHE"] {
-		t.Errorf("module cache duplicated per workspace: %q != %q", otherValues["GOMODCACHE"], values["GOMODCACHE"])
-	}
-	if otherValues["GOCACHE"] == values["GOCACHE"] {
-		t.Error("workspace build caches should remain isolated")
 	}
 }
 

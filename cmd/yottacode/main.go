@@ -64,6 +64,7 @@ func newCLI() *cobra.Command {
 		newSessionsCmd(opts),
 		newMemoryCmd(),
 		newDoctorCmd(opts),
+		newGoCacheCmd(),
 		newSetupCmd(),
 		newProviderCmd(),
 		newModelCmd(),
@@ -368,6 +369,7 @@ optional local integrations in the same summary + section shape:
   - provider reachability, auth, selected model visibility, and provider tools
   - GitHub auth + rate-limit snapshot (skip with --no-github)
   - LSP code intelligence server readiness
+  - host Go cache and workspace scratch paths
   - media editing binary readiness
   - browser readiness (only when the experimental browser feature is enabled)
   - permission policy syntax, readability, and advisory rule warnings
@@ -388,14 +390,16 @@ Use --json for scripting.`,
 			}
 			permissionsResult := permissions.Validate(cwd)
 			mediaResult := probeMediaDoctor(cmd.Context())
-			lspResult := probeLSPDoctor(cmd.Context(), *opts, fileCfg)
+			lspResult := probeLSPDoctor(cmd.Context(), fileCfg)
 			providerResult := adapter.Probe(cmd.Context(), adapterConfigFromOptions(*opts))
-			sandboxResult := probeSandboxDoctor(fileCfg.Sandbox)
+			hostGo := probeHostGoDoctor(cmd.Context(), cwd)
+			sandboxResult := probeSandboxDoctor(fileCfg.Sandbox, hostGo.Layout)
 			githubResult := GitHubProbeResult{Status: doctorStatusSkipped, Skipped: true}
 			if !noGitHub {
 				githubResult = probeGitHub(cmd.Context())
 			}
 			summary := newDoctorSummary(providerResult, githubResult, lspResult, mediaResult, sandboxResult, permissionsResult)
+			summary.HostGoDetail = &hostGo
 			if browserFeatureEnabled(fileCfg, opts.Experimental) {
 				br := probeBrowserDoctor(cmd.Context())
 				addPersistentProfile(&br, fileCfg, browser.DefaultPersistentProfileDir)
@@ -413,6 +417,7 @@ Use --json for scripting.`,
 					GitHub      GitHubProbeResult            `json:"github"`
 					LSP         LSPDoctorResult              `json:"lsp_code_intelligence"`
 					Media       MediaDoctorResult            `json:"media_editing"`
+					HostGo      HostGoDoctorResult           `json:"host_go"`
 					Sandbox     SandboxDoctorResult          `json:"sandbox"`
 					Browser     *BrowserDoctorResult         `json:"browser,omitempty"`
 					Permissions permissions.ValidationReport `json:"permissions"`
@@ -424,6 +429,7 @@ Use --json for scripting.`,
 					LSP:         lspResult,
 					Media:       mediaResult,
 					Sandbox:     sandboxResult,
+					HostGo:      hostGo,
 					Browser:     summary.BrowserDetail,
 					Permissions: permissionsResult,
 				}

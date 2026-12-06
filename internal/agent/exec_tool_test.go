@@ -53,7 +53,7 @@ func TestRunBashTool_PreservesSafeHostEnvironment(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
-	got, err := prepareRunBashCommand("printf ok", HostSandbox{}, dir)
+	got, _, err := prepareRunBashCommand(t.Context(), "printf ok", HostSandbox{}, dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -65,11 +65,11 @@ func TestRunBashTool_PreservesSafeHostEnvironment(t *testing.T) {
 func TestRunBashTool_GoCommandAlwaysUsesSafeEnvironment(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("HOME", t.TempDir())
-	got, err := prepareRunBashCommand("go version", HostSandbox{}, dir)
+	got, _, err := prepareRunBashCommand(t.Context(), "go version", HostSandbox{}, dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range []string{"GOTMPDIR=", "GOCACHE=", "GOMODCACHE=", "GOTELEMETRY='off'"} {
+	for _, key := range []string{"GOTMPDIR=", "GOCACHE=", "GOMODCACHE=", "GOENV='off'"} {
 		if !strings.Contains(got, key) {
 			t.Errorf("wrapped Go command missing %s: %q", key, got)
 		}

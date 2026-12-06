@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -14,6 +15,18 @@ import (
 )
 
 func TestDoctorCmd_JSONOutput(t *testing.T) {
+	home, workspace, bin := t.TempDir(), t.TempDir(), t.TempDir()
+	t.Setenv("HOME", home)
+	t.Chdir(workspace)
+	if err := os.WriteFile("main.go", []byte("package main\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(bin, "gopls-started")
+	t.Setenv("SERVER_START_MARKER", marker)
+	if err := os.WriteFile(filepath.Join(bin, "gopls"), []byte("#!/bin/sh\n: > \"$SERVER_START_MARKER\"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprint(w, `{"data":[{"id":"gpt-5"},{"id":"gpt-4.1"}]}`)
@@ -48,10 +61,12 @@ func TestDoctorCmd_JSONOutput(t *testing.T) {
 		}
 	}
 	var got struct {
-		EndpointReachable bool     `json:"endpoint_reachable"`
-		AuthOK            bool     `json:"auth_ok"`
-		ModelVisible      bool     `json:"model_visible"`
-		AvailableModels   []string `json:"available_models"`
+		EndpointReachable bool               `json:"endpoint_reachable"`
+		AuthOK            bool               `json:"auth_ok"`
+		ModelVisible      bool               `json:"model_visible"`
+		AvailableModels   []string           `json:"available_models"`
+		HostGo            HostGoDoctorResult `json:"host_go"`
+		LSP               LSPDoctorResult    `json:"lsp_code_intelligence"`
 		Summary           struct {
 			GitHub string `json:"github"`
 		} `json:"summary"`
@@ -68,6 +83,18 @@ func TestDoctorCmd_JSONOutput(t *testing.T) {
 	}
 	if len(got.AvailableModels) != 2 {
 		t.Fatalf("available models = %+v", got.AvailableModels)
+	}
+	layout := got.HostGo.Layout
+	if layout == nil || layout.Scope != "workspace" || layout.BuildCache == "" || layout.ModCache == "" || layout.Scratch == "" {
+		t.Fatalf("doctor host_go JSON = %+v", got.HostGo)
+	}
+	if len(got.LSP.Languages) != 1 || !got.LSP.Languages[0].ServerAvailable || got.LSP.Languages[0].Probe != "skipped: readiness only" {
+		t.Fatalf("doctor LSP JSON = %+v", got.LSP)
+	}
+	for _, path := range []string{marker, layout.BuildCache, layout.ModCache, layout.Scratch} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("doctor created %q: %v", path, err)
+		}
 	}
 	if got.Summary.GitHub != "skipped" || got.GitHub.Status != "skipped" || !got.GitHub.Skipped {
 		t.Fatalf("github skip status = summary %q section %+v", got.Summary.GitHub, got.GitHub)

@@ -145,3 +145,33 @@ func doctorProviderFixture(issues, warnings []string) adapter.ProbeResult {
 		Warnings:          warnings,
 	}
 }
+
+func TestDoctorReportsHostGoPathsWithoutCreatingThem(t *testing.T) {
+	home, workspace := t.TempDir(), t.TempDir()
+	t.Setenv("HOME", home)
+	result := probeHostGoDoctor(t.Context(), workspace)
+	if result.Layout == nil || result.Warning != "" {
+		t.Fatalf("host Go probe = %+v", result)
+	}
+	var text strings.Builder
+	renderHostGoSection(&text, result)
+	for _, want := range []string{result.Layout.BuildCache, result.Layout.ModCache, result.Layout.Scratch} {
+		if !strings.Contains(text.String(), want) {
+			t.Fatalf("host Go doctor missing %q: %q", want, text.String())
+		}
+	}
+	var resources SandboxDoctorResult
+	probeLocalResources(&resources, result.Layout)
+	paths := make(map[string]bool)
+	for _, resource := range resources.Resources {
+		paths[resource.Path] = true
+	}
+	for _, want := range []string{result.Layout.BuildCache, result.Layout.ModCache, result.Layout.Scratch} {
+		if !paths[want] {
+			t.Errorf("resource probe did not use resolved host Go path %q", want)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(home, ".yottacode")); !os.IsNotExist(err) {
+		t.Fatalf("doctor created host Go directories: %v", err)
+	}
+}
