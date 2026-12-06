@@ -1498,7 +1498,7 @@ fill model context with routine successful logs.
 | `command` | string | `go test ./...` |
 | `path` | string | `.` |
 
-Prompts for approval in foreground use. When a command invokes Go, `run_tests` sets `HOME`, `TMPDIR`/`GOTMPDIR`, `XDG_CACHE_HOME`, `XDG_CONFIG_HOME`, `GOCACHE`, `GOMODCACHE`, and `GOTELEMETRY=off` to yottacode-owned scratch/cache paths so Go cannot leave repo-root `.cache/`, `.config/`, `.local/`, or `go/` artifacts. Background dispatch workers cannot run `run_tests` because tests execute project code without a human approval surface.
+Prompts for approval in foreground use. When a command invokes Go, `run_tests` sets `HOME`, `TMPDIR`/`GOTMPDIR`, `XDG_CACHE_HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`, `GOCACHE`, and `GOMODCACHE` to yottacode-owned scratch/cache paths so Go does not normally leave repo-root `.cache/`, `.config/`, `.local/`, or `go/` artifacts. On the host, linked worktrees share Go build and module caches for resolvable Go commands but keep HOME, XDG, temp state, and telemetry mode private to each checkout. See [Host Go caches](cli.md#host-go-caches). Background dispatch workers cannot run `run_tests` because tests execute project code without a human approval surface.
 
 ## Go debug tools
 
@@ -2084,7 +2084,7 @@ result tells the model not to re-run it. Where background jobs are not available
   the host, the marker-based in-container kill under Podman. Podman's documented
   double-fork limitation applies (see [sandbox.md](sandbox.md)).
 
-After approval, host `run_bash` detects when inherited `HOME`, `TMPDIR`, or XDG cache/config/data/state variables point inside the current checkout. In that polluted-env case it redirects those variables to yottacode-owned scratch paths under `~/.yottacode/host-shell/<workspace>/` before running the command. This keeps tools that follow freedesktop defaults from leaking repo-root `.local/`, `.cache/`, or `.config/` directories. If a command intentionally needs the real home directory, pass the required path explicitly instead of relying on inherited `HOME`.
+After approval, host `run_bash` detects when inherited `HOME`, `TMPDIR`, or XDG cache/config/data/state variables point inside the current checkout. In that polluted-env case it redirects those variables to yottacode-owned scratch paths under `~/.yottacode/host-shell/<workspace>/` before running the command. This keeps tools that follow freedesktop defaults from leaking repo-root `.local/`, `.cache/`, or `.config/` directories. If a command intentionally needs the real home directory, pass the required path explicitly instead of relying on inherited `HOME`. For detected Go commands, host `run_bash` always uses the same [cache and scratch layout](cli.md#host-go-caches) as host `run_tests`.
 
 `run_bash` refuses command segments that invoke `sudo`, `doas`, or `pkexec` before starting the shell. Those privilege frontends can hand the terminal an OS-owned password prompt that yottacode cannot render as an approval card, cancel reliably, or audit, so the safe path is to run the elevated command yourself in a separate terminal and then ask yottacode to continue.
 

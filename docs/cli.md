@@ -202,6 +202,47 @@ yottacode doctor --json
 
 `doctor` prints a grep-friendly report with a top-level summary and consistent sections for provider, GitHub, LSP, media, and sandbox checks. It probes the provider `/models` endpoint for reachability, auth status, model visibility, provider capabilities, and bounded model-list samples; GitHub can be skipped with `--no-github`. The JSON form is intended for scripts and keeps the provider fields at the top level for compatibility while adding nested section/status objects.
 
+### Host Go caches
+
+Host `run_tests` and `run_bash` (when they detect a Go command), and Go LSP
+servers, use `~/.yottacode/host-go-cache/repo-<hash>/{cache,modcache}`. The
+SHA-256 key is based on the absolute, symlink-resolved Git common directory:
+linked worktrees share the caches, but separate clones do not. `HOME`, XDG
+cache/config/data/state, and `TMPDIR`/`GOTMPDIR` stay under a separate private
+`~/.yottacode/host-go-scratch/workspace-<hash>/` keyed by the canonical checkout
+root. Host Go disables `GOENV` and inherited `GOCACHEPROG`, puts `GOPLSCACHE`
+under scratch, and sets Go's actual telemetry mode to `off` there. Without Git,
+both caches are scoped to the canonical workspace path. If the base would be
+inside any checkout of the repository, that worktree family uses
+`/var/tmp/yottacode-<uid>/` instead. The sandbox mount and your terminal's own
+Go caches are unchanged.
+
+A direct Go command, a literal `go -C <dir> ...`, and a simple literal
+`cd <dir> && go ...` use the effective checkout's caches. A detected Go call
+whose directory can't be determined statically (for example `go -C "$dir"`
+or a more complex shell script) uses fresh, unshared temporary caches. This
+is not a shell sandbox: Go launched indirectly by arbitrary scripts/build
+systems or through computed command names is not intercepted, and commands
+can explicitly override the environment.
+
+`yottacode doctor` shows the resolved host paths for the current directory
+(`host_go` in JSON). Its LSP check inventories available servers without
+starting them; use `lsp_status` in a session to probe initialization. To review the old host-only cache layout, run:
+
+```sh
+yottacode go-cache legacy
+yottacode go-cache legacy --json
+```
+
+The report is always a dry run. It lists legacy build/test and module cache
+paths and their separate logical file sizes. It covers the old `host-go`
+locations under `~/.yottacode` and `/var/tmp/yottacode-<uid>`, plus the old
+Go LSP caches under `/var/tmp/yottacode-<uid>/lsp`. Nothing is migrated or
+deleted automatically. After stopping any older yottacode sessions and Go
+processes using them, you can manually delete just the exact legacy cache
+directories you verified in the report. Deleting a module cache means modules
+will need to be downloaded again if that cache is reused.
+
 ## ChatGPT OAuth
 
 ```bash

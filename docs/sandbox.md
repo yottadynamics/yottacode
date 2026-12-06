@@ -277,10 +277,9 @@ backend change (`podman` ↔ `none`) still needs a new session.
   scratch directory (`/var/tmp/yottacode-go/<workspace>/`), avoiding repo-root
   cache pollution from `.cache/`, `.config/`, `.local/`, `.yottacode/tmp/`,
   `.scratch/`, or `go/`. Unsandboxed host `run_tests` applies the same
-  repo-clean environment for Go commands under `~/.yottacode/host-go/<workspace>/`.
-  Both paths also set `GOTELEMETRY=off`, keeping Go telemetry counters out of the
-  checked-out tree even when the host environment would normally resolve them
-  under the repository.
+  repo-clean environment for Go commands with [separate host caches and workspace scratch](cli.md#host-go-caches).
+  Host execution sets the actual telemetry mode to `off` in private scratch.
+  Sandboxed execution keeps Go state outside the checked-out tree.
 - `GOCACHE` and `GOMODCACHE` for sandboxed runs point at the shared, host-mounted
   `~/.yottacode/sandbox-go-cache/` directory above — not the per-workspace
   scratch dir — so Go's build and module cache survive container recreation

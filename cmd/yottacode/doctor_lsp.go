@@ -2,10 +2,7 @@ package main
 
 import (
 	"context"
-	"strings"
-	"time"
 
-	"github.com/yottadynamics/yottacode/internal/cli"
 	"github.com/yottadynamics/yottacode/internal/config"
 	"github.com/yottadynamics/yottacode/internal/lsp"
 )
@@ -41,30 +38,19 @@ type LSPDoctorManager struct {
 	MaxServers int `json:"max_servers"`
 }
 
-func probeLSPDoctor(ctx context.Context, _ cli.ChatOptions, cfg config.Config) LSPDoctorResult {
+func probeLSPDoctor(ctx context.Context, cfg config.Config) LSPDoctorResult {
 	langs, err := lsp.DetectWorkspace(ctx, ".", 2000)
 	if err != nil {
 		return LSPDoctorResult{Status: doctorStatusIssue, Enabled: true, Error: err.Error()}
 	}
 	langs = lsp.ApplyOverridesToDetected(langs, cfg.LSP.Servers)
-	out := LSPDoctorResult{Status: doctorStatusOK, Enabled: true, Manager: LSPDoctorManager{MaxServers: lsp.DefaultManagerMaxServers()}, Note: "default-on; servers are local subprocesses and are never auto-installed"}
+	out := LSPDoctorResult{Status: doctorStatusOK, Enabled: true, Manager: LSPDoctorManager{MaxServers: lsp.DefaultManagerMaxServers()}, Note: "readiness checks only; no servers started (use lsp_status to check initialization)"}
 	for _, lang := range langs {
 		probe := "missing"
-		caps := ""
-		disabled := lspDisabled(cfg.LSP.Disabled, lang.ID)
-		if disabled {
+		if lspDisabled(cfg.LSP.Disabled, lang.ID) {
 			probe = "skipped: disabled"
 		} else if lang.ServerAvailable {
-			probe = "ok"
-			probeCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
-			client, err := lsp.NewClient(probeCtx, lang.Language, lsp.WorkspaceRoot(".", lang.Language, "."))
-			cancel()
-			if err != nil {
-				probe = "failed: " + err.Error()
-			} else {
-				caps = formatDoctorLSPCapabilities(client.Capabilities())
-				_ = client.Close()
-			}
+			probe = "skipped: readiness only"
 		}
 		out.Languages = append(out.Languages, LSPDoctorLanguage{
 			ID:              lang.ID,
@@ -74,12 +60,9 @@ func probeLSPDoctor(ctx context.Context, _ cli.ChatOptions, cfg config.Config) L
 			ServerAvailable: lang.ServerAvailable,
 			InstallHint:     installHintIfMissing(lang),
 			Probe:           probe,
-			Capabilities:    caps,
 			Override:        len(cfg.LSP.Servers[lang.ID]) > 0,
 		})
-		if strings.HasPrefix(probe, "failed:") {
-			out.Status = doctorStatusIssue
-		} else if probe == "missing" && out.Status == doctorStatusOK {
+		if probe == "missing" && out.Status == doctorStatusOK {
 			out.Status = doctorStatusWarning
 		}
 	}
@@ -103,33 +86,4 @@ func lspDisabled(disabled []string, id string) bool {
 		}
 	}
 	return false
-}
-
-func formatDoctorLSPCapabilities(c lsp.Capabilities) string {
-	parts := make([]string, 0, 16)
-	add := func(name string, ok bool) {
-		if ok {
-			parts = append(parts, name)
-		}
-	}
-	add("workspace_symbol", c.WorkspaceSymbol)
-	add("document_symbol", c.DocumentSymbol)
-	add("document_highlight", c.DocumentHighlight)
-	add("selection_range", c.SelectionRange)
-	add("definition", c.Definition)
-	add("type_definition", c.TypeDefinition)
-	add("implementation", c.Implementation)
-	add("references", c.References)
-	add("hover", c.Hover)
-	add("signature_help", c.SignatureHelp)
-	add("code_action", c.CodeAction)
-	add("code_action_resolve", c.CodeActionResolve)
-	add("call_hierarchy", c.CallHierarchy)
-	add("rename", c.Rename)
-	add("rename_prepare", c.RenamePrepare)
-	add("formatting", c.Formatting)
-	if len(parts) == 0 {
-		return "none"
-	}
-	return strings.Join(parts, ",")
 }

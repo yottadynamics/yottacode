@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/yottadynamics/yottacode/internal/hostgocache"
 	"github.com/yottadynamics/yottacode/internal/sandboxcache"
 	"github.com/yottadynamics/yottacode/internal/worktree"
 )
@@ -556,27 +557,45 @@ func TestRunTestsTool_FailureOutputIsBounded(t *testing.T) {
 
 func TestRunTestsTool_HostGoCommandUsesRepoCleanScratch(t *testing.T) {
 	tmp := gitInit(t)
-	fakeHome := t.TempDir()
+	fakeHome := filepath.Join(t.TempDir(), "user's home")
 	t.Setenv("HOME", fakeHome)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmp, ".config"))
 	t.Setenv("XDG_CACHE_HOME", filepath.Join(tmp, ".cache"))
-	runCommand, err := (&RunTestsTool{}).prepareRunTestsCommand("go env GOTELEMETRY XDG_CONFIG_HOME GOCACHE GOMODCACHE", HostSandbox{}, tmp)
+	runCommand, _, err := (&RunTestsTool{}).prepareRunTestsCommand(t.Context(), "go env GOTELEMETRY XDG_CONFIG_HOME GOCACHE GOMODCACHE", HostSandbox{}, tmp)
 	if err != nil {
 		t.Fatalf("prepareRunTestsCommand: %v", err)
 	}
-	goScratch := filepath.Join(fakeHome, ".yottacode", "host-go", safeScratchName(tmp))
+	layout, err := hostgocache.Resolve(t.Context(), tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	goScratch := layout.Scratch
+	bashCommand, _, err := prepareRunBashCommand(t.Context(), "go env GOTELEMETRY XDG_CONFIG_HOME GOCACHE GOMODCACHE", HostSandbox{}, tmp)
+	if err != nil || bashCommand != runCommand {
+		t.Fatalf("host run_bash should use the same Go environment: %q, %v", bashCommand, err)
+	}
 	for _, fragment := range []string{
-		"HOME='" + goScratch + "'",
-		"XDG_CONFIG_HOME='" + filepath.Join(goScratch, "xdg-config") + "'",
-		"XDG_CACHE_HOME='" + filepath.Join(goScratch, "xdg-cache") + "'",
-		"GOCACHE='" + filepath.Join(goScratch, "cache") + "'",
-		"GOMODCACHE='" + filepath.Join(goScratch, "modcache") + "'",
-		"GOTELEMETRY='off'",
+		"HOME=" + shellQuoteSingle(goScratch),
+		"XDG_CONFIG_HOME=" + shellQuoteSingle(filepath.Join(goScratch, "xdg-config")),
+		"XDG_CACHE_HOME=" + shellQuoteSingle(filepath.Join(goScratch, "xdg-cache")),
+		"GOCACHE=" + shellQuoteSingle(layout.BuildCache),
+		"GOMODCACHE=" + shellQuoteSingle(layout.ModCache),
+		"GOENV='off'",
 	} {
 		if !strings.Contains(runCommand, fragment) {
 			t.Fatalf("host Go command missing %s: %q", fragment, runCommand)
 		}
 	}
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "go"), []byte("#!/bin/sh\nprintf '%s\\n' \"$HOME\" \"$GOCACHE\" \"$GOMODCACHE\" \"$GOENV\"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	out, err := (HostSandbox{}).Command(t.Context(), runCommand, tmp).CombinedOutput()
+	if want := strings.Join([]string{layout.Scratch, layout.BuildCache, layout.ModCache, "off", ""}, "\n"); err != nil || string(out) != want {
+		t.Fatalf("invoked Go environment = %q, %v; want %q", out, err, want)
+	}
+
 	for _, polluted := range []string{
 		filepath.Join(tmp, ".config"),
 		filepath.Join(tmp, ".cache"),
@@ -614,7 +633,7 @@ func TestRunTestsTool_DetectsGoCommands(t *testing.T) {
 
 func TestRunTestsTool_HostNonGoCommandKeepsLegacyEnvironment(t *testing.T) {
 	tmp := t.TempDir()
-	runCommand, err := (&RunTestsTool{}).prepareRunTestsCommand("printf ok", HostSandbox{}, tmp)
+	runCommand, _, err := (&RunTestsTool{}).prepareRunTestsCommand(t.Context(), "printf ok", HostSandbox{}, tmp)
 	if err != nil {
 		t.Fatalf("prepareRunTestsCommand: %v", err)
 	}

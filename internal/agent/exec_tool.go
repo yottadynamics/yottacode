@@ -176,10 +176,17 @@ func (t *RunBashTool) Execute(ctx context.Context, argsJSON string) (string, err
 		// The loop emits the user-facing CwdChanged event; direct tool users
 		// still need the command to run from the repaired directory.
 	}
-	preparedCommand, err := prepareRunBashCommand(a.Command, t.sandbox(), t.Cwd.Get())
+	cwd, sb := t.Cwd.Get(), t.sandbox()
+	preparedCommand, cleanup, err := prepareRunBashCommand(ctx, a.Command, sb, cwd)
 	if err != nil {
 		return "", fmt.Errorf("run_bash: %w", err)
 	}
+
+	defer func() {
+		if cleanup != nil {
+			cleanup()
+		}
+	}()
 
 	// A foreground timeout above the cap is promoted to a tracked background job
 	// rather than refused or clamped, so a legitimately long build is neither
@@ -201,10 +208,11 @@ func (t *RunBashTool) Execute(ctx context.Context, argsJSON string) (string, err
 			return "run_bash: background mode is not available in this session; run the command in the foreground with a larger timeout_ms (max " +
 				fmt.Sprint(runBashMaxTimeout.Milliseconds()) + ").", nil
 		}
-		job, err := t.Jobs.Start(t.sandbox(), preparedCommand, t.Cwd.Get(), notify)
+		job, err := t.Jobs.start(sb, preparedCommand, cwd, notify, cleanup)
 		if err != nil {
 			return "run_bash: could not start background job: " + err.Error(), nil
 		}
+		cleanup = nil // the job now owns the temporary layout
 		return backgroundStartResult(job, promoted), nil
 	}
 
@@ -212,7 +220,7 @@ func (t *RunBashTool) Execute(ctx context.Context, argsJSON string) (string, err
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	c := t.sandbox().Command(runCtx, preparedCommand, t.Cwd.Get())
+	c := sb.Command(runCtx, preparedCommand, cwd)
 	var stdout, stderr headTailBuffer
 	c.Stdout = &stdout
 	c.Stderr = &stderr
@@ -272,20 +280,26 @@ func backgroundStartResult(job *shellJob, promoted bool) string {
 	return b.String()
 }
 
-func prepareRunBashCommand(command string, sandbox Sandbox, root string) (string, error) {
-	withGo := runTestsCommandUsesGo(command)
+func prepareRunBashCommand(ctx context.Context, command string, sandbox Sandbox, root string) (string, func(), error) {
+	sandboxed := sandbox.Label() != (HostSandbox{}).Label()
+	if !sandboxed {
+		if wrapped, usesGo, cleanup, err := prepareHostGoCommand(ctx, command, root); usesGo || err != nil {
+			return wrapped, cleanup, err
+		}
+	}
+	withGo := sandboxed && runTestsCommandUsesGo(command)
 	// Ordinary host commands should retain the user's real HOME and XDG config.
 	// Redirect only when inherited state points into the checkout; Go commands
 	// are always wrapped because the toolchain also writes implicit cache,
 	// telemetry, and executable temporary files.
-	if sandbox.Label() == (HostSandbox{}).Label() && !withGo && !runBashEnvLeaksIntoRoot(root) {
-		return command, nil
+	if !sandboxed && !runBashEnvLeaksIntoRoot(root) {
+		return command, nil, nil
 	}
-	env, err := commandEnvironment(root, sandbox.Label() != (HostSandbox{}).Label(), withGo)
+	env, err := commandEnvironment(root, sandboxed, withGo)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
-	return env.wrap(command, withGo), nil
+	return env.wrap(command, withGo), nil, nil
 }
 
 func runBashEnvLeaksIntoRoot(root string) bool {

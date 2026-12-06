@@ -177,8 +177,8 @@ If sandboxed Go tests fail with `fork/exec /tmp/go-build.../*.test: permission
 denied`, upgrade yottacode. Sandboxed `run_tests` now keeps `/tmp` mounted
 `noexec` for hardening but exports `TMPDIR`, `GOTMPDIR`, `HOME`,
 `XDG_CACHE_HOME`, and `XDG_CONFIG_HOME` under `/var/tmp/yottacode-go/<workspace>/`
-inside the sandbox so Go can compile and execute test binaries safely, and
-disables Go telemetry with `GOTELEMETRY=off`, so tests should not leave
+inside the sandbox so Go can compile and execute test binaries safely. Go
+state is redirected outside the checkout, so tests should not leave
 repo-root `.cache/`, `.config/`, `.local/`, `.yottacode/tmp/`, `.scratch/`, or
 `go/` directories that would break later `go test ./...` discovery or
 workspace-root tests.
@@ -226,10 +226,12 @@ safely; they are rebuilt on demand:
 
 ```bash
 rm -rf /var/tmp/yottacode-$(id -u)/sandbox-go-cache
-rm -rf ~/.yottacode/host-go ~/.yottacode/host-shell
 ```
 
-Do not remove those directories while commands are using them. Repo-local
+For old host Go caches, run `yottacode go-cache legacy` to see separate
+build/test and module sizes before manually removing any listed path. `doctor`
+shows the active host Go paths; see [Host Go caches](cli.md#host-go-caches).
+Do not remove cache directories while commands are using them. Repo-local
 `.yottacode/host-go` or `.yottacode/host-shell` directories indicate an older
 or inherited workspace-local HOME; remove them after stopping jobs and before
 opening a PR.

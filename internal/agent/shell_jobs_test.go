@@ -755,3 +755,36 @@ func TestShellJobs_LogRemovedWhenJobExpires(t *testing.T) {
 		t.Errorf("log should be removed after expiry, stat err = %v", err)
 	}
 }
+
+func TestShellJobs_CleansUnsharedHostGoCacheAfterExit(t *testing.T) {
+	h := newJobsHarness(t)
+	root := t.TempDir()
+	t.Setenv("GOTOOLCHAIN", "local")
+	t.Setenv("TARGET", root)
+	prepared, cleanup, err := prepareRunBashCommand(t.Context(), `go -C "$TARGET" env GOCACHE`, HostSandbox{}, root)
+	if err != nil || cleanup == nil {
+		t.Fatalf("expected unshared Go command: %q, %v", prepared, err)
+	}
+	t.Cleanup(cleanup)
+	job, err := h.jobs.start(HostSandbox{}, prepared, root, false, cleanup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitJob(t, job)
+	out, err := h.jobs.Wait(t.Context(), job.id, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "exit=0") || !strings.Contains(out, "yottacode-host-go-unshared-") {
+		t.Fatalf("unexpected background result: %s", out)
+	}
+	for _, line := range strings.Split(out, "\n") {
+		if strings.HasPrefix(line, "/") && strings.HasSuffix(line, "/cache") {
+			if _, err := os.Stat(line); !os.IsNotExist(err) {
+				t.Fatalf("background command cache remains: %v", err)
+			}
+			return
+		}
+	}
+	t.Fatalf("missing Go cache output in %q", out)
+}

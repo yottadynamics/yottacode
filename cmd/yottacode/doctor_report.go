@@ -1,8 +1,8 @@
 package main
 
 import (
+	"context"
 	"fmt"
-	"golang.org/x/sys/unix"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -10,8 +10,11 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/yottadynamics/yottacode/internal/adapter"
 	"github.com/yottadynamics/yottacode/internal/config"
+	"github.com/yottadynamics/yottacode/internal/hostgocache"
 	"github.com/yottadynamics/yottacode/internal/permissions"
 	"github.com/yottadynamics/yottacode/internal/sandboxcache"
 )
@@ -49,6 +52,7 @@ type DoctorSummary struct {
 	// so the report is unchanged for everyone else.
 	Browser       doctorStatus         `json:"browser,omitempty"`
 	BrowserDetail *BrowserDoctorResult `json:"-"`
+	HostGoDetail  *HostGoDoctorResult  `json:"-"`
 }
 
 // SandboxDoctorResult reports sandbox configuration and Go cache visibility.
@@ -105,7 +109,20 @@ func statusFromIssuesWarnings(issues, warnings []string) doctorStatus {
 	}
 }
 
-func probeSandboxDoctor(cfg config.SandboxConfig) SandboxDoctorResult {
+type HostGoDoctorResult struct {
+	Layout  *hostgocache.Layout `json:"layout,omitempty"`
+	Warning string              `json:"warning,omitempty"`
+}
+
+func probeHostGoDoctor(ctx context.Context, cwd string) HostGoDoctorResult {
+	layout, err := hostgocache.Resolve(ctx, cwd)
+	if err != nil {
+		return HostGoDoctorResult{Warning: err.Error()}
+	}
+	return HostGoDoctorResult{Layout: &layout}
+}
+
+func probeSandboxDoctor(cfg config.SandboxConfig, hostGo *hostgocache.Layout) SandboxDoctorResult {
 	result := SandboxDoctorResult{
 		Backend: strings.TrimSpace(cfg.Backend),
 		Image:   strings.TrimSpace(cfg.Image),
@@ -113,7 +130,7 @@ func probeSandboxDoctor(cfg config.SandboxConfig) SandboxDoctorResult {
 	if result.Backend == "" {
 		result.Backend = "none"
 	}
-	probeLocalResources(&result)
+	probeLocalResources(&result, hostGo)
 	if result.Backend == "none" {
 		result.Status = doctorStatusSkipped
 		result.Skipped = true
@@ -154,7 +171,7 @@ func probeSandboxDoctor(cfg config.SandboxConfig) SandboxDoctorResult {
 	return result
 }
 
-func probeLocalResources(result *SandboxDoctorResult) {
+func probeLocalResources(result *SandboxDoctorResult, hostGo *hostgocache.Layout) {
 	if dir, ok := doctorCgroupDir(); ok {
 		current, currentErr := doctorReadInt(filepath.Join(dir, "pids.current"))
 		maxData, maxErr := os.ReadFile(filepath.Join(dir, "pids.max"))
@@ -181,10 +198,10 @@ func probeLocalResources(result *SandboxDoctorResult) {
 	if cache, err := sandboxcache.GoHostCacheDir(); err == nil {
 		paths = append(paths, cache)
 	}
+	if hostGo != nil {
+		paths = append(paths, hostGo.Scratch, hostGo.BuildCache, hostGo.ModCache)
+	}
 	if cwd, err := os.Getwd(); err == nil {
-		if scratch, err := sandboxcache.HostGoScratchDir(cwd); err == nil {
-			paths = append(paths, scratch)
-		}
 		if scratch, err := sandboxcache.HostShellScratchDir(cwd); err == nil {
 			paths = append(paths, scratch)
 		}
@@ -325,6 +342,9 @@ func formatDoctorReport(summary DoctorSummary, provider adapter.ProbeResult, git
 	renderMediaSection(&b, media)
 	if summary.BrowserDetail != nil {
 		renderBrowserSection(&b, *summary.BrowserDetail)
+	}
+	if summary.HostGoDetail != nil {
+		renderHostGoSection(&b, *summary.HostGoDetail)
 	}
 	renderSandboxSection(&b, sandbox)
 	renderPermissionsSection(&b, permissionReport)
@@ -469,6 +489,16 @@ func renderMediaSection(b *strings.Builder, result MediaDoctorResult) {
 		renderMediaBinaryLine(b, "  ", bin)
 	}
 	renderIssuesWarnings(b, "  ", result.Issues, result.Warnings)
+}
+
+func renderHostGoSection(b *strings.Builder, result HostGoDoctorResult) {
+	b.WriteString("\nHost Go:\n")
+	if result.Warning != "" {
+		fmt.Fprintf(b, "  warning: %s\n", result.Warning)
+	}
+	if p := result.Layout; p != nil {
+		fmt.Fprintf(b, "  scope: %s\n  build cache: %s\n  module cache: %s\n  workspace scratch: %s\n", p.Scope, p.BuildCache, p.ModCache, p.Scratch)
+	}
 }
 
 func renderSandboxSection(b *strings.Builder, result SandboxDoctorResult) {
