@@ -3,8 +3,10 @@ package memory
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 )
 
@@ -211,5 +213,31 @@ func TestStatus_OllamaDown(t *testing.T) {
 	reachable, installed := client.Status(context.Background())
 	if reachable || installed {
 		t.Errorf("Status() = (reachable=%v, installed=%v), want (false, false)", reachable, installed)
+	}
+}
+
+func TestEmbeddingEndpointDoesNotFollowEnvironmentOrRedirect(t *testing.T) {
+	var contacted atomic.Bool
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("request reached the unapproved endpoint")
+		http.Error(w, "unexpected", http.StatusBadRequest)
+	}))
+	defer other.Close()
+	t.Setenv("OLLAMA_HOST", other.URL)
+	approved := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/tags" {
+			fmt.Fprint(w, `{"models":[{"name":"example:latest"}]}`)
+			return
+		}
+		contacted.Store(true)
+		http.Redirect(w, r, other.URL, http.StatusTemporaryRedirect)
+	}))
+	defer approved.Close()
+	client, _ := ResolveEmbedClient(context.Background(), "auto", "example", approved.URL)
+	if client == nil || client.BaseURL != approved.URL {
+		t.Fatalf("did not resolve the approved endpoint: %+v", client)
+	}
+	if _, err := client.Embed(context.Background(), "private memory"); err == nil || !contacted.Load() {
+		t.Fatalf("expected redirect from the approved endpoint to fail: %v", err)
 	}
 }

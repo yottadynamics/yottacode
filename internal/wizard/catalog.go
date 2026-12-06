@@ -55,37 +55,36 @@ type CatalogEntry struct {
 	// entry; credentials continue to use APIKeyEnv.
 	Headers map[string]string
 
-	// Note is a one-line hint shown next to the provider in the
-	// multi-select. Keep short — anything longer than 50 chars wraps
-	// awkwardly on narrow terminals.
+	// Note describes what the provider offers and how to connect.
+	// Keep it short for single-line picker rows.
 	Note string
 }
 
 // Catalog is the ordered list of providers offered in the wizard.
-// Order matters: it's the screen order in the multi-select. Most-loved
+// Order matters: it's the screen order in the picker. Most-loved
 // providers go first; "custom" lands at the bottom for power users.
 var Catalog = []CatalogEntry{
-	{Name: "openai-auth", Kind: "openai-auth", BaseURL: "https://chatgpt.com/backend-api/codex", APIKeyEnv: "", Note: "OpenAI via ChatGPT login (browser OAuth)"},
-	{Name: "copilot-auth", Kind: "copilot", BaseURL: "https://api.githubcopilot.com", APIKeyEnv: "", Note: "GitHub Copilot (device code OAuth)"},
-	{Name: "anthropic", Kind: "anthropic", BaseURL: "https://api.anthropic.com", APIKeyEnv: "ANTHROPIC_API_KEY", Note: "Claude (Anthropic) — model list from internal/catalog (refresh via cmd/yotta-models)"},
-	{Name: "openai", Kind: "openai", BaseURL: "https://api.openai.com/v1", APIKeyEnv: "OPENAI_API_KEY", Note: "GPT + o-series (OpenAI) — model list from internal/catalog"},
+	{Name: "openai-auth", Kind: "openai-auth", BaseURL: "https://chatgpt.com/backend-api/codex", APIKeyEnv: "", Note: "ChatGPT account (browser sign-in)"},
+	{Name: "copilot-auth", Kind: "copilot", BaseURL: "https://api.githubcopilot.com", APIKeyEnv: "", Note: "GitHub Copilot (device code sign-in)"},
+	{Name: "anthropic", Kind: "anthropic", BaseURL: "https://api.anthropic.com", APIKeyEnv: "ANTHROPIC_API_KEY", Note: "Anthropic models (API key)"},
+	{Name: "openai", Kind: "openai", BaseURL: "https://api.openai.com/v1", APIKeyEnv: "OPENAI_API_KEY", Note: "OpenAI models (API key)"},
 	{Name: "openrouter", Kind: "openai-compatible", BaseURL: "https://openrouter.ai/api/v1", APIKeyEnv: "OPENROUTER_API_KEY", Headers: map[string]string{
 		"HTTP-Referer":            "https://yottacode.ai",
 		"X-OpenRouter-Title":      "yottacode",
 		"X-OpenRouter-Categories": "cli-agent",
-	}, Note: "OpenRouter — OpenAI-compatible models with yottacode attribution"},
-	{Name: "gemini", Kind: "gemini", BaseURL: "https://generativelanguage.googleapis.com", APIKeyEnv: "GEMINI_API_KEY", Note: "Gemini (Google) — model list from internal/catalog"},
-	{Name: "xai", Kind: "xai", BaseURL: "https://api.x.ai/v1", APIKeyEnv: "XAI_API_KEY", Note: "Grok (xAI) — model list from internal/catalog"},
+	}, Note: "Models from many providers (API key)"},
+	{Name: "gemini", Kind: "gemini", BaseURL: "https://generativelanguage.googleapis.com", APIKeyEnv: "GEMINI_API_KEY", Note: "Google Gemini models (API key)"},
+	{Name: "xai", Kind: "xai", BaseURL: "https://api.x.ai/v1", APIKeyEnv: "XAI_API_KEY", Note: "Grok models (API key)"},
 	// Google Vertex AI is one UX row. The configure screen asks for the
 	// family and then writes one of the protocol-specific provider kinds.
-	{Name: "google-vertex", Kind: "vertex", BaseURL: "https://us-central1-aiplatform.googleapis.com/v1/projects/PROJECT/locations/us-central1/endpoints/openapi", APIKeyEnv: "", Note: "Google Vertex AI (choose Gemini or Claude; gcloud ADC)"},
-	{Name: "nvidia-nim", Kind: "openai-compatible", BaseURL: "https://integrate.api.nvidia.com/v1", APIKeyEnv: "NVIDIA_API_KEY", Note: "NVIDIA NIM — OpenAI-compatible endpoint at build.nvidia.com"},
-	{Name: "ollama", Kind: "ollama", BaseURL: "http://localhost:11434/v1", APIKeyEnv: "", Note: "local models via Ollama (auto-probed on localhost:11434)"},
+	{Name: "google-vertex", Kind: "vertex", BaseURL: "https://us-central1-aiplatform.googleapis.com/v1/projects/PROJECT/locations/us-central1/endpoints/openapi", APIKeyEnv: "", Note: "Google Cloud models (gcloud sign-in)"},
+	{Name: "nvidia-nim", Kind: "openai-compatible", BaseURL: "https://integrate.api.nvidia.com/v1", APIKeyEnv: "NVIDIA_API_KEY", Note: "NVIDIA hosted models (API key)"},
+	{Name: "ollama", Kind: "ollama", BaseURL: "http://localhost:11434/v1", APIKeyEnv: "", Note: "Local models (running Ollama server)"},
 	// APIKeyEnv is non-empty so the configure screen shows a key field
 	// (many of the gateways below — Groq, Fireworks, OpenRouter,
 	// Together — require one); a genuinely keyless target (local vLLM,
 	// Llama Stack) still works via the existing ctrl+s skip-key flow.
-	{Name: "custom", Kind: "openai-compatible", BaseURL: "", APIKeyEnv: "CUSTOM_API_KEY", Note: "Custom OpenAI-compatible endpoint (vLLM, Llama Stack, Groq, Fireworks, OpenRouter, Together, ...)"},
+	{Name: "custom", Kind: "openai-compatible", BaseURL: "", APIKeyEnv: "CUSTOM_API_KEY", Note: "OpenAI-compatible URL (optional API key)"},
 }
 
 // VertexFamily identifies which concrete Vertex API surface the combined

@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/BurntSushi/toml"
+
 	"github.com/yottadynamics/yottacode/internal/config"
 )
 
@@ -69,7 +71,7 @@ func Apply(plan Plan, opts WriteOptions) (WriteOutcome, error) {
 		if merge {
 			return mergeConfig(plan, out.ConfigPath)
 		}
-		return plan.RenderTOML(), nil
+		return renderReplacement(plan, out.ConfigPath)
 	})
 	out.BackupPath = backup
 	out.WroteBackup = backup != ""
@@ -92,6 +94,35 @@ func Apply(plan Plan, opts WriteOptions) (WriteOutcome, error) {
 	}
 
 	return out, nil
+}
+
+// Called under the setup write lock for writes, and read-only for previews.
+func renderReplacement(plan Plan, path string) (string, error) {
+	if !plan.keepRetrievalOnReplace && !plan.preserveRetrieval {
+		return plan.RenderTOML(), nil
+	}
+	if plan.preserveRetrieval {
+		if _, err := os.Stat(path); os.IsNotExist(err) {
+			return plan.RenderTOML(), nil
+		}
+	}
+	cfg, err := config.Load(path)
+	if err != nil {
+		if plan.preserveRetrieval {
+			// --force can recover an unreadable/invalid configuration.
+			return plan.RenderTOML(), nil
+		}
+		return "", fmt.Errorf("keep current retrieval settings: %w", err)
+	}
+	plan.RetrievalStrategy, plan.EmbeddingModel, plan.EmbeddingEndpoint = "", "", "" // the complete persisted section follows
+	var b strings.Builder
+	b.WriteString(plan.RenderTOML())
+	if err := toml.NewEncoder(&b).Encode(struct {
+		Retrieval config.RetrievalConfig `toml:"retrieval"`
+	}{cfg.Retrieval}); err != nil {
+		return "", err
+	}
+	return b.String(), nil
 }
 
 // renderEnvFile decides what .env body to write. When the target

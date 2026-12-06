@@ -258,3 +258,33 @@ func newAnthropicPlan() Plan {
 		EnvKeys:        map[string]string{e.APIKeyEnv: "sk-test"},
 	}
 }
+
+func TestPlanValidateSeparatesEmbeddingAndAssistantModels(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		edit func(*Plan)
+		want string
+	}{
+		{"search allowed", func(p *Plan) { p.EmbeddingModel = "nomic-embed-text:v1.5" }, ""},
+		{"provider default rejected", func(p *Plan) { p.Providers[0].DefaultModel = "all-minilm:latest" }, "provider"},
+		{"active rejected", func(p *Plan) { p.ActiveModel = "text-embedding-3-small" }, "active model"},
+		{"router rejected", func(p *Plan) {
+			p.EnableRouter = true
+			p.RouterPolicy = "fallback-chain"
+			p.RouterCandList = []string{"anthropic:team/bge-m3:latest"}
+		}, "router candidate"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plan := newAnthropicPlan()
+			tc.edit(&plan)
+			err := plan.Validate()
+			if tc.want == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), "embedding model") {
+				t.Fatalf("expected an embedding-model error for %s, got %v", tc.want, err)
+			}
+		})
+	}
+}

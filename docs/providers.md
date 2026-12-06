@@ -35,7 +35,7 @@ yottacode --model <your-model-id> --base-url https://api.openai.com/v1 --api-key
 yottacode setup
 ```
 
-The wizard writes provider profiles to `~/.yottacode/config.toml`. When Ollama is running, setup probes the local server, shows detected model tags in a picker, and can enable semantic memory search with a detected or newly pulled local embedding model.
+The wizard writes provider profiles to `~/.yottacode/config.toml`. To pick Ollama as an assistant, the server must report an installed chat model. If it cannot, check `OLLAMA_HOST` or start Ollama, pull a chat model if needed, then press **r** to refresh or **Esc** to choose another provider. Keyword memory search works without Ollama. Semantic search is a separate, optional setup choice, offered only for a verified loopback Ollama endpoint. See [semantic memory setup](memory.md#advanced-semantic-memory-setup) for what text is sent and how to opt in.
 
 ## Provider profiles
 

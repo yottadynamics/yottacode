@@ -114,14 +114,27 @@ func Run(ctx context.Context, opts Options) error {
 	}
 	out := resolved.Out
 
-	plan, err := buildPlan(ctx, resolved)
+	if !resolved.NonInteractive && !resolved.PrintOnly && !resolved.FromEnv {
+		plan, outcome, err := runInteractive(ctx, resolved)
+		if err != nil {
+			return err
+		}
+		reportOutcome(out, outcome, plan)
+		return nil
+	}
+
+	plan, err := buildPlanFromOptions(ctx, resolved)
 	if err != nil {
 		return err
 	}
 
 	if resolved.PrintOnly {
+		body, err := renderReplacement(plan, resolved.ConfigPath)
+		if err != nil {
+			return err
+		}
 		fmt.Fprintln(out, "# config.toml")
-		fmt.Fprint(out, plan.RenderTOML())
+		fmt.Fprint(out, body)
 		if envBody := plan.RenderEnv(); envBody != "" {
 			fmt.Fprintln(out)
 			fmt.Fprintln(out, "# .env")
@@ -143,63 +156,43 @@ func Run(ctx context.Context, opts Options) error {
 	return nil
 }
 
-// buildPlan dispatches. Interactive flows go through runInteractive
-// (Bubbletea); -y / --from-env flows go through buildPlanFromOptions.
-// PrintOnly is a non-interactive build by definition — we don't open
-// a UI just to dump TOML.
-func buildPlan(ctx context.Context, opts Options) (Plan, error) {
-	if opts.NonInteractive || opts.PrintOnly || opts.FromEnv {
-		return buildPlanFromOptions(ctx, opts)
-	}
-	return runInteractive(ctx, opts)
-}
-
-// reportOutcome prints the post-write summary. Aligned columns +
-// styled checkmarks pick up the polish the interactive review block
-// uses; lipgloss falls back to plain text on a non-TTY out so test
-// captures and pipes stay clean. Provider/model is rendered with
-// " · " (mid-dot) instead of "provider:model" because ollama tags
-// already contain colons (qwen3.5:9b) and the joined form is
-// ambiguous.
+// reportOutcome prints a plain summary after the wizard has returned to the
+// regular terminal buffer. Provider/model uses a mid-dot because Ollama model
+// tags already contain colons.
 func reportOutcome(out io.Writer, oc WriteOutcome, plan Plan) {
 	const labelW = 9 // "wrote" / "active" / "router" + padding to align
 
 	fmt.Fprintln(out)
-	fmt.Fprintln(out, "  "+styleOK.Render("✓")+" "+styleSelected.Render("Setup complete."))
+	fmt.Fprintln(out, "  ✓ Setup complete.")
 	fmt.Fprintln(out)
 
 	writeLine := func(verb, body string) {
-		fmt.Fprintf(out, "    %s %-*s %s\n",
-			styleOK.Render("✓"),
-			labelW, styleMuted.Render(verb),
-			body)
+		fmt.Fprintf(out, "    ✓ %-*s %s\n", labelW, verb, body)
 	}
 
 	if oc.WroteBackup {
-		writeLine("backed up", stylePathHL.Render(oc.BackupPath))
+		writeLine("backed up", oc.BackupPath)
 	}
 	if oc.WroteConfig {
-		writeLine("wrote", stylePathHL.Render(oc.ConfigPath))
+		writeLine("wrote", oc.ConfigPath)
 	}
 	if oc.WroteEnv {
-		writeLine("wrote",
-			stylePathHL.Render(oc.EnvPath)+" "+styleDim.Render("(0600)"))
+		writeLine("wrote", oc.EnvPath+" (0600)")
 	}
 	if plan.ActiveProvider != "" {
-		body := styleSelected.Render(plan.ActiveProvider)
+		body := plan.ActiveProvider
 		if plan.ActiveModel != "" {
-			body += " " + styleMuted.Render("·") + " " + styleSelected.Render(plan.ActiveModel)
+			body += " · " + plan.ActiveModel
 		}
 		writeLine("active", body)
 	}
 	if plan.EnableRouter && len(plan.RouterCandList) > 0 {
-		body := styleSelected.Render(plan.RouterPolicy) +
-			" " + styleMuted.Render("["+strings.Join(plan.RouterCandList, ", ")+"]")
+		body := plan.RouterPolicy + " [" + strings.Join(plan.RouterCandList, ", ") + "]"
 		writeLine("router", body)
 	}
 
 	fmt.Fprintln(out)
-	fmt.Fprintln(out, "  "+styleHint.Render("Launch with:")+" "+styleSelected.Render("yottacode"))
+	fmt.Fprintln(out, "  Launch with: yottacode")
 	fmt.Fprintln(out)
 }
 
@@ -208,11 +201,9 @@ func reportOutcome(out io.Writer, oc WriteOutcome, plan Plan) {
 //
 //   - explicit --provider list wins, with unknown names rejected
 //   - else if --from-env, every catalog entry whose APIKeyEnv is in
-//     the live environment plus Ollama if probe-reachable
-//   - else default to "anthropic" alone (the path of least surprise
-//     for non-interactive defaulting; users with no key will hit a
-//     resolution error downstream and that's the right cliff)
-func providersForOptions(ctx context.Context, opts Options) ([]CatalogEntry, error) {
+//     the live environment plus Ollama if it has an installed chat model
+//   - else use the first provider with a detected API key
+func providersForOptions(opts Options, probe OllamaProbeResult) ([]CatalogEntry, error) {
 	if len(opts.Providers) > 0 {
 		out := make([]CatalogEntry, 0, len(opts.Providers))
 		for _, name := range opts.Providers {
@@ -247,10 +238,9 @@ func providersForOptions(ctx context.Context, opts Options) ([]CatalogEntry, err
 				out = append(out, *e)
 			}
 		}
-		// Always probe Ollama in --from-env: it's the local provider
-		// case where there's no env key to detect, but if the daemon
-		// is up we should offer it.
-		if probe := ProbeOllama(ctx, ""); probe.Reachable {
+		// Ollama can be auto-enabled without an API key, but only if
+		// it has an installed assistant model.
+		if probe.Reachable && len(probe.assistantModels()) > 0 {
 			if !seen["ollama"] {
 				if e := FindCatalogEntry("ollama"); e != nil {
 					out = append(out, *e)
@@ -258,6 +248,9 @@ func providersForOptions(ctx context.Context, opts Options) ([]CatalogEntry, err
 			}
 		}
 		if len(out) == 0 {
+			if probe.Reachable {
+				return nil, noOllamaChatError()
+			}
 			return nil, fmt.Errorf("--from-env: no provider keys detected in environment (set ANTHROPIC_API_KEY / OPENAI_API_KEY / OPENROUTER_API_KEY / GEMINI_API_KEY / XAI_API_KEY / NVIDIA_API_KEY, or run Ollama)")
 		}
 		return out, nil
@@ -285,13 +278,19 @@ func knownProviders() string {
 // opening the UI. This is the path -y, --from-env, and --print-only
 // take.
 func buildPlanFromOptions(ctx context.Context, opts Options) (Plan, error) {
-	entries, err := providersForOptions(ctx, opts)
+	var probe OllamaProbeResult
+	if (opts.FromEnv && len(opts.Providers) == 0) || hasProviderOption(opts.Providers, "ollama") {
+		probe = ProbeOllama(ctx, "")
+	}
+	entries, err := providersForOptions(opts, probe)
 	if err != nil {
 		return Plan{}, err
 	}
 	plan := Plan{
-		EnvKeys:      map[string]string{},
-		SkipEnvWrite: opts.SkipEnvWrite,
+		EnvKeys:           map[string]string{},
+		SkipEnvWrite:      opts.SkipEnvWrite,
+		RetrievalStrategy: "bm25",
+		preserveRetrieval: true,
 	}
 	snap := SnapshotEnv()
 	for _, e := range entries {
@@ -302,21 +301,21 @@ func buildPlanFromOptions(ctx context.Context, opts Options) (Plan, error) {
 			APIKeyEnv: e.APIKeyEnv,
 			Headers:   cloneHeaders(e.Headers),
 		}
-		// Non-interactive setup (-y, --from-env) doesn't pick a
-		// default model — there's no curated list to pick a default
-		// from anymore (catalog is consumed lazily by the picker, not
-		// preselected here) and a free-form provider has no defensible
-		// guess. Users running --print-only get a config with empty
-		// default_model that they can fill in by hand or via a follow-
-		// up `yottacode setup`.
+		// Only Ollama has a live list of installed models. Don't guess
+		// a model for other providers in non-interactive mode.
+		if e.Kind == "ollama" {
+			if probe.BaseURL != "" {
+				pp.BaseURL = strings.TrimSuffix(probe.BaseURL, "/v1") + "/v1"
+			}
+			if models := probe.assistantModels(); probe.Reachable && len(models) > 0 {
+				pp.DefaultModel = models[0]
+			} else {
+				return Plan{}, noOllamaChatError()
+			}
+		}
 		if e.APIKeyEnv != "" && snap.Present[e.APIKeyEnv] {
 			pp.EnvAlreadySet = true
 		}
-		// Free-form providers without explicit models stay as-is
-		// (the runtime accepts a provider with no models entry as
-		// long as default_model is empty too — but the wizard's
-		// non-interactive path can't pick a free-form model out of
-		// thin air, so error if that's the active provider).
 		if e.Name == "custom" && strings.TrimSpace(pp.BaseURL) == "" {
 			// Environment presence alone must not create an invalid custom
 			// profile; interactive setup is required to supply its endpoint.
@@ -340,6 +339,8 @@ func buildPlanFromOptions(ctx context.Context, opts Options) (Plan, error) {
 				hit = true
 				if model == "" {
 					plan.ActiveModel = pp.DefaultModel
+				} else if pp.Kind == "ollama" && !isEmbeddingModel(model) && !probe.hasChatModel(model) {
+					return Plan{}, fmt.Errorf("--active: Ollama chat model %q was not reported by the server; check OLLAMA_HOST and the installed chat models", model)
 				}
 				break
 			}
@@ -377,26 +378,21 @@ func buildPlanFromOptions(ctx context.Context, opts Options) (Plan, error) {
 		}
 	}
 
-	// Retrieval: when Ollama is among the enabled providers and is
-	// reachable, check for installed embedding models. If found, enable
-	// semantic search. Don't auto-pull (consistency: we never auto-pull
-	// chat models in non-interactive mode either).
-	for _, pp := range plan.Providers {
-		if pp.Kind == "ollama" {
-			probe := ProbeOllama(ctx, "")
-			if probe.Reachable {
-				detected := DetectEmbeddingModels(probe.Models)
-				if len(detected) > 0 {
-					plan.RetrievalStrategy = "auto"
-					plan.EmbeddingModel = detected[0]
-				}
-			}
-			break
-		}
-	}
-
 	if err := plan.Validate(); err != nil {
 		return Plan{}, err
 	}
 	return plan, nil
+}
+
+func hasProviderOption(providers []string, name string) bool {
+	for _, provider := range providers {
+		if strings.TrimSpace(provider) == name {
+			return true
+		}
+	}
+	return false
+}
+
+func noOllamaChatError() error {
+	return errors.New("no Ollama chat model detected: check OLLAMA_HOST, start Ollama and run `ollama pull llama3.1:8b`, or choose another provider with --provider and --active")
 }

@@ -142,7 +142,7 @@ Configure the model via [retrieval] embedding_model in
 				return err
 			}
 			cfg, _ := config.LoadDefault()
-			client := memory.NewEmbedClient("", cfg.Retrieval.EmbeddingModel)
+			client := memory.NewEmbedClient(cfg.Retrieval.EmbeddingEndpoint, cfg.Retrieval.EmbeddingModel)
 
 			ctx := context.Background()
 			if !client.Available(ctx) {
@@ -259,7 +259,7 @@ func newMemoryRecallCmd() *cobra.Command {
 			default:
 				entries = memory.EffectiveEntries(loaded.UserMemories, loaded.ProjectMemories)
 			}
-			embedClient, _ := memory.ResolveEmbedClient(cmd.Context(), retrieval.Strategy, retrieval.EmbeddingModel, "")
+			embedClient, _ := memory.ResolveEmbedClient(cmd.Context(), retrieval.Strategy, retrieval.EmbeddingModel, retrieval.EmbeddingEndpoint)
 			scored := memory.SelectWithEmbeddingsScored(cmd.Context(), entries, query, retrieval, embedClient)
 			response := memoryRecallResponse{Query: query, Results: make([]memoryRecallResult, 0, len(scored))}
 			for _, result := range scored {

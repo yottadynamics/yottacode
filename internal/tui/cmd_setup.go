@@ -10,8 +10,7 @@ import (
 )
 
 // setupDoneMsg fires when the suspended `yottacode setup` subprocess
-// returns. The TUI uses it to re-load config.toml so any new
-// providers / active selection immediately take effect.
+// returns. The TUI reloads config.toml without rebuilding the active runtime.
 type setupDoneMsg struct {
 	err error
 }
@@ -61,7 +60,18 @@ func handleSetupDone(m Model, msg setupDoneMsg) (Model, tea.Cmd) {
 		m.appendLine(styleError.Render(SysMsg(SysFailure, "setup", "config reload", err.Error())))
 		return m, nil
 	}
+	before, after := m.fileCfg.Retrieval, newCfg.Retrieval
 	m.fileCfg = newCfg
-	m.appendLine(styleAuto.Render(SysMsg(SysSuccess, "setup", "config reloaded", "/provider use <name> or restart")))
+	m.appendLine(styleAuto.Render(SysMsg(SysSuccess, "setup", "config reloaded", setupReloadHint(before, after))))
 	return m, nil
+}
+
+func setupReloadHint(before, after config.RetrievalConfig) string {
+	if before.Strategy != after.Strategy || before.EmbeddingModel != after.EmbeddingModel || before.EmbeddingEndpoint != after.EmbeddingEndpoint {
+		if after.Strategy == "auto" || after.Strategy == "semantic" {
+			return "restart yottacode to apply embedding changes, then run /memory reindex for existing notes"
+		}
+		return "restart yottacode to apply the memory search change"
+	}
+	return "/provider use <name> or restart"
 }

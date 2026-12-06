@@ -11,7 +11,7 @@ func TestViewOpenAIAuthLoginKeepsCompleteURL(t *testing.T) {
 	url := "https://auth.openai.com/oauth/authorize?client_id=app_example&code_challenge=abcdefghijklmnopqrstuvwxyz0123456789&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback"
 	m := wizardModel{width: 40, openAIAuthURL: url}
 	out := m.viewOpenAIAuthLogin()
-	urlSection := out[strings.Index(out, "If it didn't"):strings.Index(out, "Ctrl-C")]
+	urlSection := out[strings.Index(out, "If it didn't"):]
 	if strings.Contains(urlSection, "…") {
 		t.Fatal("OpenAI auth URL was truncated")
 	}

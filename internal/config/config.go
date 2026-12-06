@@ -586,6 +586,8 @@ type RetrievalConfig struct {
 	MinScore       float64 `toml:"min_score"`
 	Strategy       string  `toml:"strategy"`
 	EmbeddingModel string  `toml:"embedding_model"`
+	// Empty follows OLLAMA_HOST for existing/manual configurations.
+	EmbeddingEndpoint string `toml:"embedding_endpoint,omitempty"`
 
 	// SemanticWeight is the fraction of the "semantic" blend given to
 	// embedding cosine similarity; BM25 keyword scoring gets the remaining

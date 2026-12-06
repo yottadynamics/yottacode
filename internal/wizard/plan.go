@@ -23,8 +23,7 @@ type Plan struct {
 	Providers []PlanProvider
 
 	// Active picks the session-default provider:model. ActiveProvider
-	// must match one of Providers[].Name; ActiveModel must be present
-	// in that provider's Models.
+	// must match one of Providers[].Name; ActiveModel is the chat model ID.
 	ActiveProvider string
 	ActiveModel    string
 
@@ -53,7 +52,13 @@ type Plan struct {
 	// EmbeddingModel is the Ollama embedding model chosen during
 	// setup. Empty means "wizard didn't set one; preserve disk."
 	// Non-empty overrides [retrieval].embedding_model.
-	EmbeddingModel string
+	EmbeddingModel    string
+	EmbeddingEndpoint string // consented Ollama origin; written with an explicit model
+
+	// Set by Keep current settings when interactive setup replaces a config.
+	keepRetrievalOnReplace bool
+	// Flag-driven setup has no retrieval input; BM25 is only its fallback for a new file.
+	preserveRetrieval bool
 }
 
 // PlanProvider mirrors a config.Provider but holds only the fields the
@@ -119,6 +124,7 @@ func (p Plan) ToConfig() config.Config {
 	}
 	if p.EmbeddingModel != "" {
 		cfg.Retrieval.EmbeddingModel = p.EmbeddingModel
+		cfg.Retrieval.EmbeddingEndpoint = p.EmbeddingEndpoint
 	}
 	return cfg
 }
@@ -140,10 +146,9 @@ func (p Plan) Validate() error {
 		if strings.TrimSpace(pp.BaseURL) == "" {
 			return fmt.Errorf("provider %q: base_url is empty", pp.Name)
 		}
-		// We deliberately don't require Models or DefaultModel here.
-		// A provider with neither is a "user will set --model later"
-		// shape, valid in config.toml. The active-provider check
-		// below catches the case where the *active* one is empty.
+		if isEmbeddingModel(pp.DefaultModel) {
+			return fmt.Errorf("provider %q: %q is an embedding model for search, not a chat model", pp.Name, pp.DefaultModel)
+		}
 	}
 	if p.ActiveProvider == "" {
 		return fmt.Errorf("no active provider chosen")
@@ -151,12 +156,21 @@ func (p Plan) Validate() error {
 	if _, ok := seen[p.ActiveProvider]; !ok {
 		return fmt.Errorf("active provider %q not in enabled list", p.ActiveProvider)
 	}
+	if isEmbeddingModel(p.ActiveModel) {
+		return fmt.Errorf("active model %q is an embedding model for search; choose a chat model instead", p.ActiveModel)
+	}
 	if p.EnableRouter {
 		if !inWhitelist(config.ValidPolicies, p.RouterPolicy) {
 			return fmt.Errorf("router policy %q invalid", p.RouterPolicy)
 		}
 		if len(p.RouterCandList) == 0 {
 			return fmt.Errorf("router enabled but no candidates listed")
+		}
+		for _, candidate := range p.RouterCandList {
+			_, model, err := config.ParseCandidate(candidate)
+			if err == nil && isEmbeddingModel(model) {
+				return fmt.Errorf("router candidate %q uses an embedding model, not a chat model", candidate)
+			}
 		}
 	}
 	if cfg := p.ToConfig(); cfg.Active.Provider != "" {
@@ -244,6 +258,9 @@ func (p Plan) RenderTOML() string {
 		}
 		if p.EmbeddingModel != "" {
 			fmt.Fprintf(&b, "embedding_model = %q\n", p.EmbeddingModel)
+			if p.EmbeddingEndpoint != "" {
+				fmt.Fprintf(&b, "embedding_endpoint = %q\n", p.EmbeddingEndpoint)
+			}
 		}
 		b.WriteString("\n")
 	}

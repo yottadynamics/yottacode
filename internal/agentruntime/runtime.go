@@ -260,7 +260,7 @@ func (b *Builder) Build(ctx context.Context, spec SessionSpec) (*Runtime, error)
 	prFooter := fileCfg.Attribution.PRFooter()
 	rt.FileCfg = fileCfg
 
-	embedClient, embedReachable := memory.ResolveEmbedClient(ctx, fileCfg.Retrieval.Strategy, fileCfg.Retrieval.EmbeddingModel, "")
+	embedClient, embedReachable := memory.ResolveEmbedClient(ctx, fileCfg.Retrieval.Strategy, fileCfg.Retrieval.EmbeddingModel, fileCfg.Retrieval.EmbeddingEndpoint)
 	if embedClient == nil && embedReachable {
 		rt.Warnings = append(rt.Warnings, fmt.Sprintf(
 			"memory: embedding model %q not installed — using BM25 (run: ollama pull %s)",
