@@ -8,9 +8,10 @@ Building, testing, and extending yottacode.
 go build -o yottacode ./cmd/yottacode
 ```
 
-Requirements: Go 1.26+. Use the exact patch version in `go.mod` when validating
-security fixes or reproducing CI locally. The module is pure Go, so cross-compilation is
-straightforward:
+Use the exact Go patch version in `go.mod` when validating security fixes or
+reproducing CI locally. CI and release workflows read that version directly.
+When bumping it, update `ARG GO_VERSION` in `infra/sandbox.Containerfile` in the
+same change. The module is pure Go, so cross-compilation is straightforward:
 
 ```bash
 GOOS=darwin  GOARCH=arm64 go build -o yottacode-darwin-arm64  ./cmd/yottacode

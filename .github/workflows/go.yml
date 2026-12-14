@@ -43,7 +43,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.26.9'
+          go-version-file: go.mod
           cache: true
 
       - name: Build
@@ -96,7 +96,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.26.9'
+          go-version-file: go.mod
           cache: true
 
       - name: ACP subprocess smoke test
@@ -111,7 +111,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.26.9'
+          go-version-file: go.mod
           cache: true
 
       - name: Set up Node
@@ -158,7 +158,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.26.9'
+          go-version-file: go.mod
           cache: true
 
       - name: Check goreleaser config
