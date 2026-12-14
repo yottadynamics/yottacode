@@ -19,12 +19,16 @@ func workflowText(t *testing.T, path string) string {
 func TestSandboxImageEmbedsModuleGoToolchain(t *testing.T) {
 	containerfile := workflowText(t, "infra/sandbox.Containerfile")
 	mod := workflowText(t, "go.mod")
-	if !strings.Contains(mod, "go 1.26.11") {
-		t.Fatal("go.mod must declare Go 1.26.11")
+	// The module directive is the source of truth for the sandbox toolchain.
+	for _, line := range strings.Split(mod, "\n") {
+		if version, ok := strings.CutPrefix(line, "go "); ok {
+			if !strings.Contains(containerfile, "\nARG GO_VERSION="+version+"\n") {
+				t.Fatalf("sandbox image must embed Go %s as declared by go.mod", version)
+			}
+			return
+		}
 	}
-	if !strings.Contains(containerfile, "ARG GO_VERSION=1.26.11") {
-		t.Fatal("sandbox image must embed the Go version declared by go.mod")
-	}
+	t.Fatal("go.mod is missing its Go version directive")
 }
 
 func TestSandboxImageWorkflowPublishesReleaseTaggedPackage(t *testing.T) {
