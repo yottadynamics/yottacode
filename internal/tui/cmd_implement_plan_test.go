@@ -37,7 +37,8 @@ func TestImplementPlanPickerProjectScopeAndStatus(t *testing.T) {
 		return mode.PlanFile
 	}()
 	mustWrite(t, current, "# Current plan\n\n- Implement it\n")
-	m.planReviewDigest = planDigest("# Current plan\n\n- Implement it\n")
+	m.approvalPlanPath = current
+	m.approvalPlanBody = "# Current plan\n\n- Implement it\n"
 	m.recordPlanReview("later")
 	exitPlanMode(&m)
 

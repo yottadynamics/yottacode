@@ -64,16 +64,17 @@ func (m *Model) rememberPlanFile(path string) {
 }
 
 func (m *Model) recordPlanReview(decision string) {
-	if m.planReviewDigest == "" || m.cfg.PlanMode == nil {
+	if m.approvalPlanPath == "" || m.approvalPlanBody == "" {
 		return
 	}
-	path := m.cfg.PlanMode.PlanFile
+	// Record the exact snapshot shown in the approval dialog, not the live file.
+	path := m.approvalPlanPath
 	origin := readPlanOrigin(path)
 	if origin.Cwd == "" {
 		return // Legacy plans keep their unknown project provenance.
 	}
 	origin.Decision = decision
-	origin.Digest = m.planReviewDigest
+	origin.Digest = planDigest(m.approvalPlanBody)
 	if err := writePlanOrigin(path, origin); err != nil {
 		m.appendLine(styleError.Render("[plan] could not save review status: " + err.Error()))
 	}

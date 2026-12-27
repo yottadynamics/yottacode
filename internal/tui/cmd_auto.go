@@ -10,6 +10,7 @@ import (
 // to the implementation stop in the Shift+Tab cycle so users can enter
 // or exit auto mode without walking through plan/yolo.
 func cmdAuto(m Model, _ []string) (Model, tea.Cmd) {
+	defer m.turnRoute.lockRequestState()()
 	return toggleAutoMode(m)
 }
 
@@ -68,6 +69,7 @@ func exitAutoMode(m *Model) {
 // Each transition reuses existing helpers so the entry/exit log lines
 // stay consistent with slash commands and startup flags.
 func cycleAgentMode(m Model) (Model, tea.Cmd) {
+	defer m.turnRoute.lockRequestState()()
 	autoOn := m.cfg.AutoMode.IsActive()
 	planOn := m.cfg.PlanMode.IsActive()
 	yoloOn := m.cfg.YoloMode.IsActive()

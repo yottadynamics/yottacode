@@ -41,8 +41,14 @@ type Streamer interface {
 // Channels are passed separately to Turn so the same config can drive a
 // streaming session across many turns without rewiring.
 type LoopConfig struct {
-	Adapter  Streamer
-	Registry *Registry
+	Adapter Streamer
+	// RefreshModel updates the adapter and context budget before a round.
+	// LockRequestState, when set, serializes that refresh and the prompt
+	// and tool snapshot with frontend mode changes. Its returned unlock
+	// function is called before compaction, file reads or provider I/O.
+	RefreshModel     func(*LoopConfig)
+	LockRequestState func() func()
+	Registry         *Registry
 	// Permissions gates every tool call against project-local rules
 	// loaded from .yottacode/permissions.json (committable) and
 	// .yottacode/permissions.local.json (gitignored). Optional: nil
@@ -485,9 +491,9 @@ func Turn(
 	// plan implementations need 100–200 iterations. Yolo mode goes
 	// further still but stays finite — a runaway backstop so a
 	// confused or adversarial model can't loop forever burning the
-	// user's API budget with no escape short of Ctrl+C. Read once at
-	// turn start so a mode toggle mid-turn doesn't change the budget
-	// mid-flight.
+	// user's API budget with no escape short of Ctrl+C. Ordinary mode
+	// toggles do not change the budget mid-flight; explicit Auto plan
+	// approval can extend it once to start implementation.
 	effectiveCap := cfg.MaxIterations
 	switch {
 	case cfg.FixedIterationCap:
@@ -500,6 +506,7 @@ func Turn(
 	case cfg.AutoMode.IsActive():
 		effectiveCap *= 4
 	}
+	planAutoBudgetGranted := false
 	for state.iteration = 1; state.iteration <= effectiveCap; state.iteration++ {
 		if err := send(ctx, events, IterationStart{
 			Number: state.iteration,
@@ -507,6 +514,8 @@ func Turn(
 		}); err != nil {
 			return err
 		}
+
+		request := snapshotIterationRequest(&cfg, history)
 
 		// Report live context usage for loops that know their window
 		// (subagents set Compaction). The runner forwards this to the task
@@ -521,7 +530,7 @@ func Turn(
 		// looked well under the window.
 		if cfg.Compaction != nil && cfg.Compaction.Window > 0 {
 			_ = send(ctx, events, ContextUsage{
-				Tokens: cfg.Compaction.calib.scale(contextwindow.EstimateTokens(*history) + toolSchemaTokens(cfg.Registry)),
+				Tokens: cfg.Compaction.calib.scale(contextwindow.EstimateTokens(snapshotHistory(cfg, history)) + contextwindow.EstimateToolSchemas(request.tools)),
 				Window: cfg.Compaction.Window,
 			})
 		}
@@ -532,17 +541,17 @@ func Turn(
 		// tool_result appended — so the rewrite preserves pairing. No-op
 		// unless cfg.Compaction is set (subagents opt in; TUI/oneshot
 		// manage context themselves).
-		if err := maybeCompact(ctx, cfg, state.history, events); err != nil {
+		if _, err := compactRequest(ctx, cfg, state.history, events, false, &request); err != nil {
 			return err
 		}
 
 		var final *adapter.Message
 		var err error
 		for {
-			sent := snapshotHistory(cfg, state.history)
-			final, err = streamIteration(ctx, cfg, sent, events)
+			sent := request.messages(snapshotHistory(cfg, state.history))
+			final, err = streamIteration(ctx, cfg, sent, request.tools, events)
 			if err == nil && final != nil && cfg.Compaction != nil {
-				cfg.Compaction.calib.observe(final.Provider+"/"+final.Model, contextwindow.EstimateTokens(sent)+toolSchemaTokens(cfg.Registry), reportedPromptTokens(final.Usage))
+				cfg.Compaction.calib.observe(final.Provider+"/"+final.Model, contextwindow.EstimateTokens(sent)+contextwindow.EstimateToolSchemas(request.tools), reportedPromptTokens(final.Usage))
 			}
 			// Provider context-limit errors are normally pre-stream HTTP
 			// rejections. Retry only when no assistant content reached the UI;
@@ -551,7 +560,7 @@ func Turn(
 			// Anthropic today; Gemini/Ollama may need more strings), and router
 			// fallback can surface only the final candidate's error.
 			if err != nil && adapter.IsContextOverflow(err) && final == nil && cfg.Compaction != nil && state.overflowRecoveryAttempts < 1 {
-				changed, compactErr := compact(ctx, cfg, state.history, events, true)
+				changed, compactErr := compactRequest(ctx, cfg, state.history, events, true, &request)
 				if compactErr != nil {
 					return compactErr
 				}
@@ -624,7 +633,8 @@ func Turn(
 			}); err != nil {
 				return err
 			}
-			if err := executeToolCalls(ctx, cfg, final.ToolCalls, history, events, decisions, state.toolFailures, &state.duplicateReads); err != nil {
+			autoApproved, err := executeToolCalls(ctx, cfg, final.ToolCalls, history, events, decisions, state.toolFailures, &state.duplicateReads)
+			if err != nil {
 				if isCancelErr(err) {
 					// executeToolCalls repairs history for any abort, not
 					// just this one, so history is valid either way here.
@@ -642,6 +652,13 @@ func Turn(
 				}
 				_ = send(ctx, events, ErrorEvent{Err: err})
 				return err
+			}
+			// Only successful, explicit Auto approval of a plan can grow
+			// the turn budget. Apply the normal Auto cap and reserve at
+			// least one follow-up, even at a larger (e.g. Yolo) cap.
+			if autoApproved && !cfg.FixedIterationCap && !planAutoBudgetGranted {
+				planAutoBudgetGranted = true
+				effectiveCap = max(effectiveCap, 4*cfg.MaxIterations, state.iteration+1)
 			}
 			// Between tool rounds: check for a user message queued
 			// by the TUI. History is clean (all tool_use entries
@@ -696,50 +713,72 @@ func Turn(
 	return nil
 }
 
+// iterationRequest pins the model-facing prompt and tools before compaction
+// can yield to the frontend. Tool execution still uses live permissions.
+type iterationRequest struct {
+	system, addenda []adapter.Message
+	tools           []adapter.Tool
+}
+
+func snapshotIterationRequest(cfg *LoopConfig, history *[]adapter.Message) iterationRequest {
+	var req iterationRequest
+	var planActive bool
+	var planPath string
+	func() {
+		if cfg.LockRequestState != nil {
+			defer cfg.LockRequestState()()
+		}
+		if cfg.RefreshModel != nil {
+			cfg.RefreshModel(cfg)
+		}
+		withHistoryLock(*cfg, func() {
+			req.system = append(req.system, (*history)[:leadingSystemCount(*history)]...)
+		})
+		planActive = cfg.PlanMode.IsActive()
+		if planActive {
+			planPath = cfg.PlanMode.PlanFile
+		}
+		loopActive := cfg.LoopControl.IsActive()
+		req.tools = cfg.Registry.AsAdapterToolsFiltered(iterationToolFilter(planActive, loopActive))
+		if loopActive {
+			req.addenda = append(req.addenda, adapter.Message{
+				Role:    adapter.RoleSystem,
+				Content: fmt.Sprintf(LoopIterationAddendum, cfg.LoopControl.Context()),
+			})
+		}
+	}()
+	if planActive {
+		req.addenda = append(req.addenda, adapter.Message{
+			Role:    adapter.RoleSystem,
+			Content: fmt.Sprintf(PlanModeAddendum, planPath, readPlanFileForAddendum(planPath)),
+		})
+	}
+	return req
+}
+
+func (r iterationRequest) messages(history []adapter.Message) []adapter.Message {
+	// Use the compacted conversation, but never substitute a different
+	// role's prompt into this round or its overflow retry.
+	tail := history[leadingSystemCount(history):]
+	base := append(make([]adapter.Message, 0, len(r.system)+len(tail)), r.system...)
+	return insertAfterLeadingSystem(append(base, tail...), r.addenda)
+}
+
+func leadingSystemCount(history []adapter.Message) int {
+	i := 0
+	for i < len(history) && history[i].Role == adapter.RoleSystem {
+		i++
+	}
+	return i
+}
+
 func streamIteration(
 	ctx context.Context,
 	cfg LoopConfig,
-	history []adapter.Message,
+	msgs []adapter.Message,
+	tools []adapter.Tool,
 	events chan<- Event,
 ) (*adapter.Message, error) {
-	// Gate per-iteration tools by live mode — the model should never see
-	// (or invent) exit_plan_mode outside of plan mode, nor enter_plan_mode
-	// while it's already in it, nor loop_control outside a /loop iteration.
-	planActive := cfg.PlanMode.IsActive()
-	loopActive := cfg.LoopControl.IsActive()
-	tools := cfg.Registry.AsAdapterToolsFiltered(iterationToolFilter(planActive, loopActive))
-	// When plan mode is active, prepend a fresh system message carrying
-	// the plan-mode addendum (path + current contents of the plan
-	// file). Re-read on every iteration so the model always sees the
-	// live plan body — critical for resume (model has no other way to
-	// learn what was previously planned) and for catching out-of-band
-	// edits (user manually tweaks the plan in $EDITOR mid-session).
-	// Done per-iteration on a local slice so the persisted history
-	// stays untouched.
-	//
-	// Addenda go AFTER the leading system message(s), not before: they churn
-	// (the plan body changes on every plan edit) while the base system prompt is
-	// static and carries the provider cache breakpoint, so placing them first
-	// would invalidate that whole cached prefix on every change.
-	var addenda []adapter.Message
-	// When this turn is a /loop prose iteration, add the loop-assessment
-	// addendum so the model evaluates whether the loop's goal is met and ends it
-	// via loop_control instead of re-running the same prompt forever. Local
-	// slice only — never persisted (same as the plan addendum).
-	if loopActive {
-		addenda = append(addenda, adapter.Message{
-			Role:    adapter.RoleSystem,
-			Content: fmt.Sprintf(LoopIterationAddendum, cfg.LoopControl.Context()),
-		})
-	}
-	if planActive {
-		body := readPlanFileForAddendum(cfg.PlanMode.PlanFile)
-		addenda = append(addenda, adapter.Message{
-			Role:    adapter.RoleSystem,
-			Content: fmt.Sprintf(PlanModeAddendum, cfg.PlanMode.PlanFile, body),
-		})
-	}
-	msgs := insertAfterLeadingSystem(history, addenda)
 	// Defensive normalization: never send two assistant turns in a row
 	// (Gemini rejects it; Claude 4.6+ treats it as prefill). No-op for an
 	// already-alternating history — see mergeAdjacentAssistant.
@@ -896,18 +935,12 @@ recv:
 	return final, nil
 }
 
-// insertAfterLeadingSystem returns a new slice with extra placed immediately
-// after the run of system messages at the start of history (before the first
-// non-system message). history is never modified; with no extras it is returned
-// as-is.
+// insertAfterLeadingSystem adds request-only messages without mutating history.
 func insertAfterLeadingSystem(history, extra []adapter.Message) []adapter.Message {
 	if len(extra) == 0 {
 		return history
 	}
-	i := 0
-	for i < len(history) && history[i].Role == adapter.RoleSystem {
-		i++
-	}
+	i := leadingSystemCount(history)
 	out := make([]adapter.Message, 0, len(history)+len(extra))
 	out = append(out, history[:i]...)
 	out = append(out, extra...)
@@ -936,7 +969,7 @@ func executeToolCalls(
 	decisions <-chan Decision,
 	toolFailures map[string]int,
 	duplicateReads *duplicateReadTracker,
-) error {
+) (autoApproved bool, turnErr error) {
 	for len(calls) > 0 {
 		if batch := parallelBatchSize(cfg, calls); batch > 1 {
 			results, err := executeToolCallsParallel(ctx, cfg, calls[:batch], events, decisions)
@@ -949,7 +982,7 @@ func executeToolCalls(
 				// against a strict backend (see interruptedToolResult).
 				appendToolResultsWithInterrupts(cfg, history, calls[:batch], results)
 				appendSyntheticInterrupts(cfg, history, calls[batch:])
-				return err
+				return false, err
 			}
 			appendToolResults(cfg, history, calls[:batch], results, toolFailures, duplicateReads)
 			calls = calls[batch:]
@@ -958,11 +991,23 @@ func executeToolCalls(
 		tc := calls[0]
 		start := time.Now()
 		result, images, denied, approvalSource, err := executeToolCall(ctx, cfg, tc, events, decisions)
+		if tc.Name == "exit_plan_mode" {
+			if plan := cfg.PlanMode.takeApprovedPlan(); plan != nil && err == nil && !denied && approvalSource == "user" && !strings.HasPrefix(result, "error:") {
+				autoApproved = autoApproved || plan.auto
+				// Keep the approved snapshot in the paired tool result so
+				// it accompanies history when the implementer takes over.
+				body := plan.body
+				if len(body) > planAddendumMaxBytes {
+					body = strings.ToValidUTF8(body[:planAddendumMaxBytes], "") + "\n[Plan preview truncated; consult the plan file for the rest.]"
+				}
+				result += fmt.Sprintf("\n\nApproved plan file: %s\n\n%s", plan.path, body)
+			}
+		}
 		if err != nil {
 			// Same reasoning as the parallel branch above: repair on any
 			// abort, not just a cancellation.
 			appendSyntheticInterrupts(cfg, history, calls)
-			return err
+			return false, err
 		}
 		result = applyRepeatedToolFailureGuard(tc.Name, result, toolFailures)
 		result = applyRepeatedReadCallGuard(tc.Name, tc.ArgsJSON, result, denied, duplicateReads)
@@ -984,7 +1029,7 @@ func executeToolCalls(
 		}
 		calls = calls[1:]
 	}
-	return nil
+	return autoApproved, nil
 }
 
 func annotateToolCall(cfg LoopConfig, history *[]adapter.Message, callID, status string, latencyMS int64) {

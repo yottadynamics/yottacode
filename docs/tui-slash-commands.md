@@ -467,6 +467,8 @@ When the model finishes investigating and the plan is unambiguous, it calls the 
 - **`[L]` later** — exits plan mode but signals the model to *end the turn now without implementing*. The plan file stays on disk; resume any time via `/plan list` or `yottacode --plan-resume <slug>`.
 - **`[K]` keep planning** — stays in plan mode; the model gets refinement guidance and is expected to revise the plan file and call `exit_plan_mode` again.
 
+With `/advisor on`, entering or resuming Plan selects the advisor. Approving with `[A]` (or Enter) selects the implementer for the next model request in the same turn, using that provider profile’s context window. Auto approval can extend the turn’s iteration budget once so implementation can start even if planning used its last iteration. The follow-up request includes the plan path and the reviewed text (a bounded preview for large plans), not a fresh read of the file. A round already preparing or streaming a request keeps its original model, prompt, and tool list, even if you switch modes during context compaction. The following round picks up the switch; tool execution still follows the live permission mode. `[M]` keeps the current model and does not enable Auto.
+
 If the plan file is missing or empty when `exit_plan_mode` is called, the TUI auto-denies with a console notice.
 
 ## Auto mode

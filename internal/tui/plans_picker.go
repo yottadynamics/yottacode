@@ -119,15 +119,14 @@ func formatPlanAge(d time.Duration) string {
 // confirm WHICH plan they just resumed at a glance, without the full
 // 80-char path drowning the scrollback.
 func resumePlanFile(m *Model, entry agent.PlanEntry) {
+	defer m.turnRoute.lockRequestState()()
 	state := m.cfg.PlanMode
 	if state == nil {
 		m.appendLine(styleError.Render("[plan] plan mode is not available in this build"))
 		return
 	}
-	state.PlanFile = entry.Path
+	activatePlanMode(m, entry.Path)
 	m.rememberPlanFile(entry.Path)
-	applyPlanFileToWriteTools(m.cfg.Registry, entry.Path)
-	state.Active.Store(true)
 
 	short := truncateSlug(entry.Slug, 30)
 	meta := fmt.Sprintf("%s · %s", formatPlanSize(entry.Size), formatPlanAge(time.Since(entry.Modified)))
