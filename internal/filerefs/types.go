@@ -52,15 +52,16 @@ const (
 // After Load, exactly one of Loaded or Error is meaningful: Loaded=true
 // + Content populated, or Loaded=false + Error explaining why.
 type Ref struct {
-	Token   string // the original "@path" as it appeared in input
-	Path    string // the parsed path (without the leading @)
-	Loaded  bool
-	Content string
-	Size    int    // bytes read (post-truncation)
-	Error   string // populated when Loaded is false
-	IsDir   bool   // true when Path resolves to a directory
-	Outside bool   // true when the resolved path is outside the working directory
-	Note    string // optional extra status, e.g. "resized from 8.2 MB … to 1.1 MB"
+	Token     string // the original "@path" as it appeared in input
+	Path      string // the parsed path (without the leading @)
+	Loaded    bool
+	Content   string
+	Size      int    // bytes read (post-truncation)
+	Truncated bool   // text exceeded the per-file size cap
+	Error     string // populated when Loaded is false
+	IsDir     bool   // true when Path resolves to a directory
+	Outside   bool   // true when the resolved path is outside the working directory
+	Note      string // optional extra status, e.g. "resized from 8.2 MB … to 1.1 MB"
 
 	// IsImage marks a loaded image file. Its bytes live in Data (not
 	// Content) and ride the user message as an image block; BuildSection

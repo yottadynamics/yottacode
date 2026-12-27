@@ -13,7 +13,7 @@ Once a plan is approved, the job is to land it without surprises. Surprises mean
 
 ## Before you start
 
-1. **Re-read the plan.** The approved version may differ from your memory; the file on disk is authoritative.
+1. **Read the approved plan.** If the command provides a reviewed snapshot, use that exact text without reloading the file. Otherwise, re-read the approved plan from disk rather than relying on memory.
 2. **Lay out the steps in `todo_write`.** The user sees this as a tracker card; you use it to keep yourself honest. One todo per plan step, in order.
 3. **Mark the first step `in_progress`.** Always exactly one in_progress; flip it to completed before starting the next.
 

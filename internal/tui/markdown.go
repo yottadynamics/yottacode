@@ -18,6 +18,11 @@ func newMarkdownRenderer(width int) *markdownRenderer {
 	if width < 20 {
 		width = 80
 	}
+	return newMarkdownRendererAtWidth(width)
+}
+
+// newMarkdownRendererAtWidth honors an explicit wrap budget for popup bodies.
+func newMarkdownRendererAtWidth(width int) *markdownRenderer {
 	// themeMonochrome mirrors the active theme's Palette.Monochrome
 	// (styles.go, set from buildStyles). Only "no-color" sets it —
 	// without this check glamour always rendered assistant prose with

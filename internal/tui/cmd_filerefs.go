@@ -56,7 +56,11 @@ func (m *Model) refreshFilePalette(value string) {
 // `@`. Project-relative queries fuzzy-filter the cached cwd walk (built
 // lazily); absolute, `~/` and `../` queries browse that directory live.
 func (m *Model) filterPalette(raw string) []fileEntry {
-	q := decodePaletteQuery(raw)
+	return m.filterPalettePath(decodePaletteQuery(raw))
+}
+
+// filterPalettePath also serves pickers that already have a literal query.
+func (m *Model) filterPalettePath(q string) []fileEntry {
 	if isExternalQuery(q) {
 		return listExternal(q, m.cwd)
 	}

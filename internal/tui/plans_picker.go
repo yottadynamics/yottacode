@@ -125,6 +125,7 @@ func resumePlanFile(m *Model, entry agent.PlanEntry) {
 		return
 	}
 	state.PlanFile = entry.Path
+	m.rememberPlanFile(entry.Path)
 	applyPlanFileToWriteTools(m.cfg.Registry, entry.Path)
 	state.Active.Store(true)
 

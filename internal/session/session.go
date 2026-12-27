@@ -32,6 +32,9 @@ type Session struct {
 	// Todos is the working plan written by the todo_write tool. Omitted
 	// from JSON when empty so older session files load unchanged.
 	Todos []agent.Todo `json:"todos,omitempty"`
+	// LastPlanFile is the last Markdown plan drafted or resumed in the TUI.
+	// It is a picker shortcut, not proof of approval.
+	LastPlanFile string `json:"last_plan_file,omitempty"`
 	// Worktree is the yottacode-managed worktree name this session was
 	// launched in (via `yottacode --worktree <name>`). Empty for sessions
 	// running against the main checkout. Stored so `sessions resume`
