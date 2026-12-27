@@ -23,6 +23,8 @@ worktree-dispatcher-ga
 
 ### Added
 
+- **`/implement-plan`** finds and previews a saved Markdown plan before starting implementation under the current permissions. No skill installation required.
+
 - **`yottacode sessions prune --older-than <age>`** removes old saved sessions and
   `/summarize` snapshots, which were never cleaned up. It is a dry run unless you
   pass `--yes`, judges age by last-modified time, keeps sessions you named (and their

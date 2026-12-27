@@ -126,6 +126,7 @@ func resumePlanFile(m *Model, entry agent.PlanEntry) {
 		return
 	}
 	activatePlanMode(m, entry.Path)
+	m.rememberPlanFile(entry.Path)
 
 	short := truncateSlug(entry.Slug, 30)
 	meta := fmt.Sprintf("%s · %s", formatPlanSize(entry.Size), formatPlanAge(time.Since(entry.Modified)))

@@ -3,8 +3,8 @@ package filerefs
 import (
 	"bytes"
 	"errors"
-	"image"
 	"fmt"
+	"image"
 	"io"
 	"os"
 	"path/filepath"
@@ -315,6 +315,7 @@ func LoadWith(refs []Ref, cwd string, opts LoadOptions) []Ref {
 			continue
 		}
 		ref.Content = string(data)
+		ref.Truncated = truncated
 		if truncated {
 			ref.Content += fmt.Sprintf("\n\n...[truncated; file exceeds %d bytes]", MaxFileSize)
 		}

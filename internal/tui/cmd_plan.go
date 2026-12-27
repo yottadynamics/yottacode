@@ -225,6 +225,10 @@ func maybeFillPlanFile(m *Model, userMessage string) {
 		return
 	}
 	state.PlanFile = path
+	m.rememberPlanFile(path)
+	if err := writePlanOrigin(path, planOrigin{Cwd: m.cwd}); err != nil {
+		m.appendLine(styleError.Render("[plan] could not save plan provenance: " + err.Error()))
+	}
 	applyPlanFileToWriteTools(m.cfg.Registry, path)
 	m.appendLine(renderPlanFileCard(path))
 }

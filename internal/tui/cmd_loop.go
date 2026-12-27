@@ -127,6 +127,9 @@ parseOpts:
 	case "/loop":
 		m.appendLine(styleError.Render("[loop] payload cannot be another /loop command"))
 		return m, nil
+	case "/" + implementPlanCommand:
+		m.appendLine(styleError.Render("[loop] /implement-plan requires interactive plan selection and confirmation"))
+		return m, nil
 	case "/quit", "/clear":
 		m.appendLine(styleError.Render("[loop] payload can't be /quit or /clear — a loop must not end or reset its own session"))
 		return m, nil

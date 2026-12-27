@@ -979,6 +979,7 @@ type Model struct {
 	// inactive). Esc closes without changes.
 	plansPickerOpen bool
 	plansPicker     *plansPickerState
+	implementPlan   *implementPlanState
 
 	// Checkpoints picker overlay (/checkpoints + Esc Esc). Two-screen
 	// state machine: first the prompt list (one row per past user
@@ -1851,6 +1852,9 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.inspectPickerOpen {
 			return m.updateInspectPicker(msg)
 		}
+		if m.implementPlan != nil && !m.awaitingApproval && !m.awaitingQuestion && !m.awaitingPathTrust {
+			return m.updateImplementPlan(msg)
+		}
 		if m.plansPickerOpen {
 			return m.updatePlansPicker(msg)
 		}
@@ -2171,6 +2175,10 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					//     kill the user's in-flight foreground
 					//     subagent before the error message even
 					//     printed.
+					if strings.Fields(input)[0] == "/"+implementPlanCommand {
+						// Refuse without cancelling the turn or discarding queued steering.
+						return m.runSlash(input)
+					}
 					shouldCancel := false
 					if fields := strings.Fields(input); len(fields) > 0 {
 						name := strings.TrimPrefix(fields[0], "/")
@@ -2317,6 +2325,7 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					// (Enter) because users who approve a plan are
 					// usually ready to let it run.
 					m.recordApprovedPlan(m.cfg.AutoMode != nil)
+					m.recordPlanReview("approved")
 					exitPlanMode(&m)
 					if m.cfg.AutoMode != nil {
 						m.cfg.AutoMode.Active.Store(true)
@@ -2338,6 +2347,7 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					// per-tool approval prompts continue for the
 					// implementation turn — user reviews each step.
 					m.recordApprovedPlan(false)
+					m.recordPlanReview("approved")
 					exitPlanMode(&m)
 					if !m.sendDecision(agent.AllowOnce) {
 						return m, nil
@@ -2351,6 +2361,7 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					// implementing. The plan body is already in
 					// scrollback from emitPlanBodyToScrollback so we
 					// don't need to re-emit on dismiss.
+					m.recordPlanReview("later")
 					exitPlanMode(&m)
 					m.appendLine(stylePlanBannerLabel.Render(PlanModeIcon+" plan saved for later") +
 						" " + stylePlanBannerHint.Render("— resume via /plan list or `yottacode --plan-resume <slug>`"))
@@ -2363,6 +2374,7 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					// user sees what they just did. Plan body is
 					// already in scrollback from
 					// emitPlanBodyToScrollback (above the modal).
+					m.recordPlanReview("draft")
 					m.appendLine(stylePlanBannerLabel.Render(PlanModeIcon+" plan kept") +
 						" " + stylePlanBannerHint.Render("— revise and call exit_plan_mode again when ready"))
 					if !m.sendDecision(agent.Deny) {
@@ -2701,6 +2713,9 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				// startTurnWithDisplay's own belt-and-suspenders set,
 				// below — since real conversation content is actually
 				// about to exist.
+				if strings.Fields(input)[0] == "/"+implementPlanCommand {
+					m.stagedRefPolicy = pol
+				}
 				return m.runSlash(input)
 			}
 			// A plain chat message is the unambiguous "conversation has
@@ -2749,7 +2764,14 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.MouseWheelMsg:
 		return m.handleMouseWheel(msg)
 
+	case implementPlanLoaded:
+		return m.receiveImplementPlan(msg)
+
 	case tea.PasteMsg:
+		if m.implementPlan != nil && !m.awaitingApproval && !m.awaitingQuestion && !m.awaitingPathTrust {
+			m.appendImplementPlanQuery(msg.Content)
+			return m, nil
+		}
 		// Picker overlays with a focused free-text field (Add Provider,
 		// Add MCP server, sessions rename/export/resume, skills install,
 		// the /map and skills-catalog filter boxes) need first crack at
@@ -3281,7 +3303,7 @@ func (m Model) anyOverlayOpen() bool {
 	return m.cheatsheetOpen || m.loopListOpen || m.usageOpen || m.inspectOpen || m.experimentalOpen || m.helpOpen || m.contextReportOpen ||
 		m.permissionsOpen || m.modelPickerOpen || m.providerPickerOpen ||
 		m.embedSetupOpen || m.memoryPickerOpen || m.recallPickerOpen || m.codeMapPickerOpen || m.sessionsPickerOpen || m.inspectPickerOpen ||
-		m.plansPickerOpen || m.checkpointsPickerOpen || m.subagentsPickerOpen ||
+		m.implementPlan != nil || m.plansPickerOpen || m.checkpointsPickerOpen || m.subagentsPickerOpen ||
 		m.routerPickerOpen || m.themePickerOpen || m.effortPickerOpen || m.skillsMenuOpen ||
 		m.skillsPickerOpen || m.mcpPickerOpen || m.sandboxPickerOpen || m.worktreeExitConfirmOpen
 }
@@ -3479,6 +3501,8 @@ func (m Model) activePopupBody() (box string, ok bool) {
 		return popupBox(renderSessionsPicker(m.sessionsPicker, m.popupWidth())), true
 	case m.inspectPickerOpen && m.inspectPicker != nil:
 		return popupBox(renderInspectPicker(m.inspectPicker, m.popupWidth())), true
+	case m.implementPlan != nil:
+		return m.renderImplementPlan(), true
 	case m.plansPickerOpen && m.plansPicker != nil:
 		return popupBox(renderPlansPicker(m.plansPicker, m.popupWidth())), true
 	case m.checkpointsPickerOpen && m.checkpointsPicker != nil:

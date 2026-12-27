@@ -71,6 +71,7 @@ func init() {
 	allSlash = []slashCommand{
 		// Workflow — most reached-for during active coding.
 		{Name: "plan", Help: "toggle plan mode — also Shift+Tab. Type `/plan list` to resume an earlier plan.", Run: cmdPlan},
+		{Name: implementPlanCommand, Args: "[@plan.md]", Help: "review and implement a saved plan", Run: cmdImplementPlan, PreservesTurn: true},
 		{Name: "auto", Help: "toggle auto mode for edit approvals", Run: cmdAuto},
 		{Name: "model", Help: "open the model picker (subcommands: list [all], <name>)", Run: cmdModel},
 		{Name: "provider", Help: "select a new provider (subcommands: list, use, add, remove, models)", Run: cmdProviderEntry},
@@ -221,7 +222,12 @@ func (m Model) dispatchSlash(input string) (Model, tea.Cmd) {
 		m.appendLine(styleError.Render(fmt.Sprintf("unknown command: /%s — try /help", name)))
 		return m, nil
 	}
-	next, runCmd := cmd.Run(m, fields[1:])
+	args := fields[1:]
+	if name == implementPlanCommand && len(args) != 0 {
+		// File references can contain quoted whitespace.
+		args = []string{strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(input), fields[0]))}
+	}
+	next, runCmd := cmd.Run(m, args)
 	if next.anyOverlayOpen() {
 		return next, tea.Batch(refreshWindowSizeCmd(), runCmd)
 	}
@@ -282,12 +288,12 @@ func renderHelpPanel(m Model) string {
 	b.WriteString("\n")
 
 	renderHelpCommonSection(&b, width, popupW)
-	renderHelpGroup(&b, "Workflow", allSlash[0:20], wrapWidth)
-	renderHelpGroup(&b, "Git", allSlash[20:28], wrapWidth)
-	renderHelpGroup(&b, "Integrations", allSlash[28:29], wrapWidth)
-	renderHelpGroup(&b, "Utilities", allSlash[29:42], wrapWidth)
-	renderHelpGroup(&b, "Mode", allSlash[42:43], wrapWidth)
-	renderHelpGroup(&b, "Meta", allSlash[43:], wrapWidth)
+	renderHelpGroup(&b, "Workflow", allSlash[0:21], wrapWidth)
+	renderHelpGroup(&b, "Git", allSlash[21:29], wrapWidth)
+	renderHelpGroup(&b, "Integrations", allSlash[29:30], wrapWidth)
+	renderHelpGroup(&b, "Utilities", allSlash[30:43], wrapWidth)
+	renderHelpGroup(&b, "Mode", allSlash[43:44], wrapWidth)
+	renderHelpGroup(&b, "Meta", allSlash[44:], wrapWidth)
 	if len(m.customSlash) > 0 {
 		renderHelpDetailSection(&b, "Custom commands", m.customSlash, width, popupW, m.cwd)
 	}
