@@ -62,9 +62,14 @@ func snapshotHistory(cfg LoopConfig, history *[]adapter.Message) []adapter.Messa
 	return out
 }
 
-// setHistory replaces the whole history slice under the lock (compaction).
+// setHistory commits compacted conversation history without overwriting the
+// live system prompt, which the frontend may have changed during summarization.
 func setHistory(cfg LoopConfig, history *[]adapter.Message, next []adapter.Message) {
-	withHistoryLock(cfg, func() { *history = next })
+	withHistoryLock(cfg, func() {
+		system := (*history)[:leadingSystemCount(*history)]
+		tail := next[leadingSystemCount(next):]
+		*history = append(append(make([]adapter.Message, 0, len(system)+len(tail)), system...), tail...)
+	})
 }
 
 // panicOutput is the process-wide sink for recovered panic diagnostics. It

@@ -85,6 +85,7 @@ func cmdPlan(m Model, args []string) (Model, tea.Cmd) {
 		m.openPlansPicker()
 		return m, nil
 	}
+	defer m.turnRoute.lockRequestState()()
 	return togglePlanMode(m)
 }
 
@@ -103,19 +104,7 @@ func togglePlanMode(m Model) (Model, tea.Cmd) {
 		exitPlanMode(&m)
 		return m, nil
 	}
-	// Entering: clear auto mode if it's on (plan and auto are
-	// mutually exclusive). Yolo is NOT exited — it's an orthogonal
-	// overlay flag. Then clear any stale plan file and the
-	// write-tool allowance, and flip the active flag.
-	if m.cfg.AutoMode.IsActive() {
-		exitAutoMode(&m)
-	}
-	state.PlanFile = ""
-	applyPlanFileToWriteTools(m.cfg.Registry, "")
-	state.Active.Store(true)
-	if routerModeOrOff(m.routerMode) != config.RouterModeOff {
-		m, _ = m.switchActiveModelToRouterRole("advisor")
-	}
+	activatePlanMode(&m, "")
 	// Card-shaped entry: header + body + footer in the gutter style
 	// shared with tool-output cards. The footer carries the exit keys;
 	// the persistent banner repeats them (width permitting) so the
@@ -125,6 +114,21 @@ func togglePlanMode(m Model) (Model, tea.Cmd) {
 	m.appendLine(renderPlanModeEntryCard(planEntryHintUserToggled))
 	m.appendLine("")
 	return m, nil
+}
+
+// activatePlanMode shares the permission and routing transition between
+// fresh entry and saved-plan resume. Yolo remains an orthogonal overlay.
+func activatePlanMode(m *Model, path string) {
+	if m.cfg.AutoMode.IsActive() {
+		exitAutoMode(m)
+	}
+	state := m.cfg.PlanMode
+	state.PlanFile = path
+	applyPlanFileToWriteTools(m.cfg.Registry, path)
+	state.Active.Store(true)
+	if routerModeOrOff(m.routerMode) != config.RouterModeOff {
+		*m, _ = m.switchActiveModelToRouterRole("advisor")
+	}
 }
 
 // enterPlanModeFromTool is the approve path of the enter_plan_mode
@@ -144,15 +148,7 @@ func enterPlanModeFromTool(m *Model) {
 		return
 	}
 	if !state.IsActive() {
-		if m.cfg.AutoMode.IsActive() {
-			exitAutoMode(m)
-		}
-		state.PlanFile = ""
-		applyPlanFileToWriteTools(m.cfg.Registry, "")
-		state.Active.Store(true)
-		if routerModeOrOff(m.routerMode) != config.RouterModeOff {
-			*m, _ = m.switchActiveModelToRouterRole("advisor")
-		}
+		activatePlanMode(m, "")
 		m.appendLine(renderPlanModeEntryCard(planEntryHintModelRequested))
 		m.appendLine("")
 	}
