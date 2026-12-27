@@ -703,6 +703,7 @@ type Model struct {
 
 	turnActive bool
 	turnCancel context.CancelFunc
+	turnRoute  *turnRoleRoute
 	// turnCancelRequested records an explicit user stop (Esc/Ctrl+C or a
 	// state-changing slash command). It keeps automatic/queued-message
 	// cancellation artifacts from rendering as scary interruption footers.
@@ -802,6 +803,8 @@ type Model struct {
 	approvalTool     string
 	approvalPreview  string
 	approvalArgs     string
+	approvalPlanPath string
+	approvalPlanBody string
 	approvalWrapped  *approvalPreviewCache
 	approvalControls *approvalControlsCache
 
@@ -1401,11 +1404,20 @@ func New(parent context.Context, c Config) Model {
 	}
 }
 
+// Keep the approved body separate from the mutable plan file on disk.
+func (m *Model) recordApprovedPlan(auto bool) {
+	if m.cfg.PlanMode != nil && m.approvalPlanPath != "" {
+		m.cfg.PlanMode.SetApprovedPlan(m.approvalPlanPath, m.approvalPlanBody, auto)
+	}
+}
+
 func (m *Model) clearPendingDecisionUI() {
 	m.awaitingApproval = false
 	m.approvalTool = ""
 	m.approvalPreview = ""
 	m.approvalArgs = ""
+	m.approvalPlanPath = ""
+	m.approvalPlanBody = ""
 	m.approvalWrapped = nil
 	m.approvalControls = nil
 	m.approvalScrollOffset = 0
@@ -2304,6 +2316,7 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					// git_checkpoint, rollback). [A] is the default
 					// (Enter) because users who approve a plan are
 					// usually ready to let it run.
+					m.recordApprovedPlan(m.cfg.AutoMode != nil)
 					exitPlanMode(&m)
 					if m.cfg.AutoMode != nil {
 						m.cfg.AutoMode.Active.Store(true)
@@ -2324,6 +2337,7 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					// filter stops advertising exit_plan_mode. Normal
 					// per-tool approval prompts continue for the
 					// implementation turn — user reviews each step.
+					m.recordApprovedPlan(false)
 					exitPlanMode(&m)
 					if !m.sendDecision(agent.AllowOnce) {
 						return m, nil
@@ -2897,6 +2911,7 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case turnEndedMsg:
 		m.turnActive = false
+		m.turnRoute = nil
 		// An interrupted turn never delivers the ToolResult that normally
 		// clears the pending tool, which would leave the footer's "tools X"
 		// segment and the terminal-tab working icon stuck on.
@@ -6099,8 +6114,10 @@ func (m Model) startTurnPrepared(input, displayLabel string, submitted time.Time
 	// system-prompt edits). Subagents leave this nil — their history is a
 	// private slice owned by one goroutine.
 	m.cfg.HistoryLock = m.histMu
+	m.turnRoute = &turnRoleRoute{}
+	m.turnRoute.set(m.cfg.Adapter, m.contextWindow())
 
-	go func(ev chan agent.Event, dec chan agent.Decision, errCh chan error) {
+	go func(ev chan agent.Event, dec chan agent.Decision, errCh chan error, route *turnRoleRoute) {
 		defer func() {
 			if r := recover(); r != nil {
 				// A panic inside the turn would otherwise crash the whole
@@ -6130,11 +6147,21 @@ func (m Model) startTurnPrepared(input, displayLabel string, submitted time.Time
 			defer m.histMu.Unlock()
 			m.rebuildSystemPromptForTurn(turnCtx, input)
 		}()
-		m.refreshTurnCompactionConfig()
-		err := agent.Turn(turnCtx, m.cfg, &m.sess.Messages, ev, dec)
+		cfg := m.cfg
+		cfg.LockRequestState = route.lockRequestState
+		var active *turnRoleTarget
+		cfg.RefreshModel = func(cfg *agent.LoopConfig) {
+			target := route.current.Load()
+			if target != active {
+				m.refreshTurnCompactionWindow(target.window)
+				cfg.Adapter = target.adapter
+				active = target
+			}
+		}
+		err := agent.Turn(turnCtx, cfg, &m.sess.Messages, ev, dec)
 		close(ev)
 		errCh <- err
-	}(m.eventsCh, m.decisions, m.turnErrCh)
+	}(m.eventsCh, m.decisions, m.turnErrCh, m.turnRoute)
 
 	// Re-arm the spinner tick now that there's a thinking indicator to
 	// drive. The tick self-perpetuates via spinner.Update; it stops
@@ -6262,6 +6289,8 @@ func (m Model) handleAgentEvent(ev agent.Event) (tea.Model, tea.Cmd) {
 				}
 				return m, m.finishDecisionUI()
 			}
+			m.approvalPlanPath = m.cfg.PlanMode.PlanFile
+			m.approvalPlanBody = body
 			emitPlanBodyToScrollback(&m, body)
 		}
 		// write_file body emits to scrollback BEFORE the modal opens

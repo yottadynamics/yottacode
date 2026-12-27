@@ -155,6 +155,12 @@ func maybeCompact(ctx context.Context, cfg LoopConfig, history *[]adapter.Messag
 // summarize. The changed result lets callers decide whether a retry can
 // make progress.
 func compact(ctx context.Context, cfg LoopConfig, history *[]adapter.Message, events chan<- Event, force bool) (bool, error) {
+	return compactRequest(ctx, cfg, history, events, force, nil)
+}
+
+// compactRequest budgets against the round's pinned prompt and schemas.
+// Request-only addenda count against the budget but never enter history.
+func compactRequest(ctx context.Context, cfg LoopConfig, history *[]adapter.Message, events chan<- Event, force bool, request *iterationRequest) (bool, error) {
 	cc := cfg.Compaction
 	// Threshold <= 0 or >= 1.0 both mean "preemptive compaction disabled"
 	// (deriveCompactionThreshold/DeriveCompactionThreshold return 1.0
@@ -165,14 +171,22 @@ func compact(ctx context.Context, cfg LoopConfig, history *[]adapter.Message, ev
 	if cc == nil || cc.Window <= 0 || (!force && (cc.Threshold <= 0 || cc.Threshold >= 1.0)) {
 		return false, nil
 	}
-	h := snapshotHistory(cfg, history)
-	original := h
+	original := snapshotHistory(cfg, history)
+	h := original
+	if request != nil {
+		h = append(append([]adapter.Message(nil), request.system...), original[leadingSystemCount(original):]...)
+	}
 	before := contextwindow.EstimateTokens(h)
 	// Tool schemas ride on every request but aren't part of the message
 	// slice, so EstimateTokens omits them. Count them toward the trigger —
 	// a subagent's cloned toolset is easily several thousand tokens — so
 	// compaction fires against the real on-wire size, not an undercount.
-	overhead := toolSchemaTokens(cfg.Registry)
+	var overhead int
+	if request != nil {
+		overhead = contextwindow.EstimateToolSchemas(request.tools) + contextwindow.EstimateTokens(request.addenda)
+	} else {
+		overhead = toolSchemaTokens(cfg.Registry)
+	}
 	threshold := float64(CompactionTriggerTokens(cc.Threshold, cc.Window))
 	// Estimates are scaled by the ratio learned from provider-reported prompt
 	// sizes (see compaction_calibrate.go).

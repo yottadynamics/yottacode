@@ -77,10 +77,15 @@ func deriveCompactionThreshold(autoThreshold float64) float64 {
 }
 
 func (m *Model) refreshTurnCompactionConfig() {
+	m.refreshTurnCompactionWindow(m.contextWindow())
+}
+
+// refreshTurnCompactionWindow also runs on the turn goroutine after a role
+// handoff, before the new model's first request is budgeted.
+func (m *Model) refreshTurnCompactionWindow(window int) {
 	if m.cfg.Compaction == nil {
 		return
 	}
-	window := m.contextWindow()
 	// /context can inspect the turn config while it is being prepared.
 	m.histMu.Lock()
 	defer m.histMu.Unlock()
@@ -269,6 +274,20 @@ func (m *Model) updateContextUsage(allowAuto bool) tea.Cmd {
 // (a namesake model behind a different backend can have a smaller real
 // window), and the user's context.default_window override.
 func (m Model) contextWindow() int {
+	// A selected profile owns its model overrides. Do not borrow a window
+	// from a different endpoint just because it lists the same model name.
+	if m.activeProfile != "" {
+		if p := m.fileCfg.FindProvider(m.activeProfile); p != nil {
+			window := 0
+			for _, model := range p.Models {
+				if model.Name == m.modelName && model.ContextWindow > 0 {
+					window = model.ContextWindow
+					break
+				}
+			}
+			return catalog.ResolveWindowForProvider(p.Kind, m.modelName, window, m.fileCfg.Context.DefaultWindow)
+		}
+	}
 	return catalog.ResolveWindowForProvider(
 		m.fileCfg.ProviderKindForModel(m.modelName),
 		m.modelName,

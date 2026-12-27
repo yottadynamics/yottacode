@@ -33,6 +33,25 @@ import (
 type PlanModeState struct {
 	Active   atomic.Bool
 	PlanFile string
+	approved atomic.Pointer[approvedPlan]
+}
+
+type approvedPlan struct {
+	path, body string
+	auto       bool
+}
+
+// SetApprovedPlan publishes the exact snapshot shown to the user. The turn
+// consumes it on the successful exit_plan_mode result, without reopening the file.
+func (p *PlanModeState) SetApprovedPlan(path, body string, auto bool) {
+	p.approved.Store(&approvedPlan{path: path, body: body, auto: auto})
+}
+
+func (p *PlanModeState) takeApprovedPlan() *approvedPlan {
+	if p == nil {
+		return nil
+	}
+	return p.approved.Swap(nil)
 }
 
 // IsActive is a nil-safe check used by the loop.

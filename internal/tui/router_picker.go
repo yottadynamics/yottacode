@@ -646,7 +646,11 @@ func (m Model) switchActiveModelToRouterRole(role string) (Model, tea.Cmd) {
 	provName, _, err := config.ParseCandidate(ref)
 	if err == nil {
 		cfg := loadConfigForCommand(m)
-		if p := cfg.FindProvider(provName); p != nil {
+		p := cfg.FindProvider(provName)
+		if p == nil {
+			p = m.fileCfg.FindProvider(provName)
+		}
+		if p != nil {
 			if p.BaseURL != "" {
 				m.baseURL = p.BaseURL
 			}
@@ -663,6 +667,11 @@ func (m Model) switchActiveModelToRouterRole(role string) (Model, tea.Cmd) {
 				}
 			}
 		}
+	}
+	// Publish only after the switch is complete, including the model name
+	// used to resolve the new adapter's context window.
+	if m.turnRoute != nil {
+		defer func() { m.turnRoute.set(ad, m.contextWindow()) }()
 	}
 	if m.modelName == model {
 		// Same-model role switches are still meaningful because routing state
